@@ -14,8 +14,11 @@ android {
         applicationId = "com.niccher.chege_photos_app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.2.0"
+        val versionFile = rootProject.file("VERSION")
+        val semver = if (versionFile.exists()) versionFile.readText().trim() else "1.3.0"
+
+        versionCode = 4
+        versionName = semver
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
