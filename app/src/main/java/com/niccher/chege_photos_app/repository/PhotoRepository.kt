@@ -343,7 +343,7 @@ class PhotoRepository(private val context: Context) {
             Log.d(tag, "Response HTTP ${response.code()}: ${response.message()}")
 
             val bodyStr = response.body()?.let { 
-                json.encodeToString(kotlinx.serialization.serializer<com.niccher.chege_photos_app.models.AuthResponse>(), it)
+                json.encodeToString(kotlinx.serialization.serializer<com.niccher.chege_photos_app.models.UploadResponse>(), it)
             } ?: "null"
             Log.v(tag, "Response body: $bodyStr")
 
@@ -352,18 +352,19 @@ class PhotoRepository(private val context: Context) {
                 Log.e(tag, "Upload FAILED: $errorBody")
                 PhotoSyncResult.Error(errorBody)
             } else {
-                val authResponse = response.body()
-                val status = authResponse?.status ?: "unknown"
+                val uploadResponse = response.body()
+                val status = uploadResponse?.status ?: "unknown"
                 Log.d(tag, "Upload result status: $status")
                 if (status == "success") {
-                    val msg = authResponse?.messageText ?: "OK"
+                    val msg = uploadResponse?.messageText ?: "OK"
                     Log.i(tag, "Upload SUCCESS: ${photo.name} — $msg")
                     
                     // Save uploaded metadata to local DB cache to prevent duplicate scan
                     if (sha256 != null) {
                         try {
+                            val photoId = uploadResponse?.id?.toString() ?: java.util.UUID.randomUUID().toString()
                             val cachedPhoto = com.niccher.chege_photos_app.models.CachedPhoto(
-                                id = authResponse?.id?.toString() ?: authResponse?.user?.id?.toString() ?: java.util.UUID.randomUUID().toString(),
+                                id = photoId,
                                 filename = photo.name,
                                 path = photo.file?.absolutePath ?: photo.uri.toString(),
                                 thumbnail_path = null,

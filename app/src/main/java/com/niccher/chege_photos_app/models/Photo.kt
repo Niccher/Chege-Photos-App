@@ -23,7 +23,11 @@ data class Photo(
     val is_deleted: String? = null,
     val created_at: String? = null,
     val updated_at: String? = null,
-    val file_hash: String? = null
+    val file_hash: String? = null,
+    val ocr_text: String? = null,
+    val ai_caption: String? = null,
+    val audio_transcript: String? = null,
+    val transcript_segments: String? = null
 )
 
 @Serializable

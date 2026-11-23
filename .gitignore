@@ -38,7 +38,16 @@ Thumbs.db
 
 # Android / Gradle
 .gradle/
+.kotlin/
 local.properties
 *.iml
 .cxx/
 capture/
+app/build/
+site/
+
+# Signing Secrets (NEVER commit)
+*.jks
+*.keystore
+keystore.properties
+google-services.json

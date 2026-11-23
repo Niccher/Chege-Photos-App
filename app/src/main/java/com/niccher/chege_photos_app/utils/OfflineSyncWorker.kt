@@ -32,8 +32,10 @@ class OfflineSyncWorker(
                 var success = false
                 try {
                     val response = when (action.actionType) {
-                        "FAVORITE", "UNFAVORITE" -> service.favoritePhoto(action.photoId)
-                        "ARCHIVE" -> service.archivePhoto(action.photoId)
+                        "FAVORITE" -> service.favoritePhoto(action.photoId, isFavorite = true)
+                        "UNFAVORITE" -> service.favoritePhoto(action.photoId, isFavorite = false)
+                        "ARCHIVE" -> service.archivePhoto(action.photoId, isArchived = true)
+                        "UNARCHIVE" -> service.archivePhoto(action.photoId, isArchived = false)
                         "DELETE" -> service.deletePhoto(action.photoId)
                         "RESTORE" -> service.restorePhoto(action.photoId)
                         else -> null

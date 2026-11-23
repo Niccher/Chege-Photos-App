@@ -55,6 +55,9 @@ class StreamingFileRequestBody(
 
 ## 3. Biometric Vault Gating
 
-The Private Vault view is secured using the AndroidX Biometric library:
-* Authenticates against device biometrics (`BIOMETRIC_STRONG`) or device credential PIN/Pattern.
-* Successfully authenticated cipher instances decrypt the local vault cache in memory only.
+The Private Vault is secured via a defense-in-depth model combining client-side biometric gating with server-side physical filesystem isolation:
+* Client Access: AndroidX Biometric library prompts authenticate against device biometrics (`BIOMETRIC_STRONG`) or device credential PIN/Pattern before revealing the Vault UI.
+* Disabling Biometrics: Turning off the Biometric Lock in settings requires immediate biometric verification to prevent unauthorized changes.
+* Server-Side Isolation: Vault photos are physically moved outside the public web root (`writable/vault/`) and blocked from direct HTTP access (`.htaccess`).
+* Streamed Access: Vault media is only accessible via authenticated REST API endpoints (`/api/v1/vault/media/{id}`) over TLS/secure transport.
+* Token Security: User authentication tokens are encrypted locally in `SharedPreferences` using AES-256-GCM backed by the hardware Android KeyStore (`AndroidKeyStore`), and excluded from device backups via `backup_rules.xml`.

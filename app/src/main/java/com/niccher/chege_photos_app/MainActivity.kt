@@ -3571,17 +3571,15 @@ fun ProfileScreen(sessionManager: com.niccher.chege_photos_app.utils.SessionMana
                     var checked by remember { mutableStateOf(sessionManager.isBiometricEnabled()) }
                     Switch(
                         checked = checked,
-                        onCheckedChange = { 
-                            if (it) {
-                                showBiometricPrompt(context as FragmentActivity) { success ->
+                        onCheckedChange = { targetState ->
+                            val activity = context as? FragmentActivity
+                            if (activity != null) {
+                                showBiometricPrompt(activity) { success ->
                                     if (success) {
-                                        sessionManager.setBiometricEnabled(true)
-                                        checked = true
+                                        sessionManager.setBiometricEnabled(targetState)
+                                        checked = targetState
                                     }
                                 }
-                            } else {
-                                sessionManager.setBiometricEnabled(false)
-                                checked = false
                             }
                         }
                     )
@@ -4072,6 +4070,75 @@ fun PhotoDetailsBottomSheet(
                 style = MaterialTheme.typography.headlineSmall,
                 color = MaterialTheme.colorScheme.primary
             )
+
+            if (!photo.ai_caption.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            text = "AI Description (Florence-2)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = photo.ai_caption,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            }
+
+            if (!photo.audio_transcript.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.5f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            text = "Video Transcript (Whisper Large-v3-Turbo)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.tertiary
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = photo.audio_transcript,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            }
+
+            if (!photo.ocr_text.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            text = "Detected Text (OCR)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = photo.ocr_text,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
             
             Spacer(modifier = Modifier.height(16.dp))
 
