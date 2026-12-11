@@ -18,7 +18,18 @@ import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 
 object ApiClient {
-    private var baseUrl = "https://chege-photos-webapp-production.up.railway.app/"
+    data class ServerPreset(val label: String, val url: String)
+
+    const val DEFAULT_BASE_URL = "http://10.0.2.2:11080/"
+
+    val LOCAL_DEV_PRESETS = listOf(
+        ServerPreset("Emulator Dev (:11080)", DEFAULT_BASE_URL),
+        ServerPreset("Emulator Std (:80)", "http://10.0.2.2/"),
+        ServerPreset("Local HTTPS (:11443)", "https://chegephotos.local:11443/"),
+        ServerPreset("Local HTTPS (:443)", "https://chegephotos.local/")
+    )
+
+    private var baseUrl = DEFAULT_BASE_URL
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -156,7 +167,7 @@ object ApiClient {
                 _photoService = createService(baseUrl, context)
             } catch (e: Exception) {
                 Log.e("ApiClient", "Invalid base URL, falling back to default", e)
-                baseUrl = "https://chege-photos-webapp-production.up.railway.app/"
+                baseUrl = DEFAULT_BASE_URL
                 _httpClient = buildClient(context, baseUrl)
                 _photoService = createService(baseUrl, context)
             }

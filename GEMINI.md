@@ -3,7 +3,9 @@
 ## 1. Ground Truth Architecture
 * **App Role**: Native mobile companion client built with Jetpack Compose, Room, and WorkManager.
 * **Target Platforms**: Android 10+ (API level 29 to 36).
-* **Backend Connection**: The app communicates **strictly with Chege Photos Platform** (`http://10.0.2.2` in emulator, or host LAN IP e.g. `http://192.168.x.x` on standard port 80).
+* **Backend Connection**: The app communicates **strictly with Chege Photos Platform**:
+  - **Production / Standalone (`scripts/deploy.sh`)**: `http://10.0.2.2` (emulator), `https://chegephotos.local`, or host LAN IP (`http://192.168.x.x`) on standard ports `80`/`443`.
+  - **Local Multi-App Dev (`scripts/deploy-local.sh`, default Slot 1 `11xxx`)**: `http://10.0.2.2:11080` (emulator), `https://chegephotos.local:11443`, or host LAN IP (`http://192.168.x.x:11080`). Quick presets are built into `ApiClient.LOCAL_DEV_PRESETS` and the in-app Server Settings UI.
 
 ## 2. Multi-Repo Boundaries (Two-Repo Arrangement)
 * **Two-Repo Architecture**: Chege-Photos-App (Mobile Client) + Chege-Photos-Platform (Unified Backend Monorepo).
