@@ -140,23 +140,56 @@ class MemoriesWidgetProvider : AppWidgetProvider() {
     }
 
     private fun downloadBitmap(urlString: String, context: Context): Bitmap? {
+        var connection: HttpURLConnection? = null
         return try {
             val url = URL(urlString)
-            val connection = url.openConnection() as HttpURLConnection
-            connection.doInput = true
-            
-            // Add Authorization header if token exists
-            val token = SessionManager(context).getAuthToken()
-            if (token != null) {
-                connection.setRequestProperty("Authorization", "Bearer $token")
+            connection = (url.openConnection() as HttpURLConnection).apply {
+                connectTimeout = 8000
+                readTimeout = 8000
+                doInput = true
+                val token = SessionManager(context).getAuthToken()
+                if (token != null) {
+                    setRequestProperty("Authorization", "Bearer $token")
+                }
+                connect()
             }
-            
-            connection.connect()
-            val input: InputStream = connection.inputStream
-            BitmapFactory.decodeStream(input)
+
+            if (connection.responseCode != HttpURLConnection.HTTP_OK) {
+                return null
+            }
+
+            val bytes = connection.inputStream.use { it.readBytes() }
+            if (bytes.isEmpty()) return null
+
+            // First decode with inJustDecodeBounds=true to check dimensions
+            val options = BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+
+            // Calculate inSampleSize targeting 512x512 max
+            val maxDim = 512
+            var sampleSize = 1
+            if (options.outHeight > maxDim || options.outWidth > maxDim) {
+                val halfHeight = options.outHeight / 2
+                val halfWidth = options.outWidth / 2
+                while ((halfHeight / sampleSize) >= maxDim && (halfWidth / sampleSize) >= maxDim) {
+                    sampleSize *= 2
+                }
+            }
+
+            val decodeOptions = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOptions)
         } catch (e: Exception) {
-            e.printStackTrace()
+            Log.e("MemoriesWidget", "Failed to download widget bitmap: ${e.message}")
             null
+        } finally {
+            try {
+                connection?.disconnect()
+            } catch (_: Exception) {}
         }
     }
 

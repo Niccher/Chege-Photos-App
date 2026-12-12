@@ -87,7 +87,7 @@ interface PhotoService {
         @Part deviceId: MultipartBody.Part,
         @Part deviceFingerprint: MultipartBody.Part? = null,
         @Part albumId: MultipartBody.Part? = null
-    ): Response<AuthResponse>
+    ): Response<UploadResponse>
 
     @POST("api/v1/photos/delete/{id}")
     suspend fun deletePhoto(@Path("id") id: String): Response<AuthResponse>
@@ -98,11 +98,19 @@ interface PhotoService {
     @POST("api/v1/photos/empty-trash")
     suspend fun emptyTrash(): Response<AuthResponse>
 
+    @FormUrlEncoded
     @POST("api/v1/photos/archive/{id}")
-    suspend fun archivePhoto(@Path("id") id: String): Response<AuthResponse>
+    suspend fun archivePhoto(
+        @Path("id") id: String,
+        @Field("is_archived") isArchived: Boolean? = null
+    ): Response<AuthResponse>
 
+    @FormUrlEncoded
     @POST("api/v1/photos/favorite/{id}")
-    suspend fun favoritePhoto(@Path("id") id: String): Response<AuthResponse>
+    suspend fun favoritePhoto(
+        @Path("id") id: String,
+        @Field("is_favorite") isFavorite: Boolean? = null
+    ): Response<AuthResponse>
 
     @FormUrlEncoded
     @POST("api/v1/albums")

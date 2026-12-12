@@ -1,33 +1,29 @@
-# Continuous Integration & Automation
+# Local Verification & Quality Checks
 
-Continuous integration pipelines, automated tests, and documentation verification for Chege Photos Android App.
+Build verification, unit tests, static analysis, and documentation checks for **Chege Photos Android App**.
 
----
-
-## 1. CI Workflow Overview
-
-The mobile repository utilizes GitHub Actions for continuous integration:
-
-| Workflow | File Path | Trigger | Responsibilities |
-|---|---|---|---|
-| **Docs Quality Verification** | `.github/workflows/docs-verify.yml` | Push & PR to `main`/`master` touching `README.md` or `docs/**` | Runs `scripts/lint-docs.py` (checks line limits, leaked instructions, broken markdown links) and verifies external links via `markdown-link-check`. |
-| **Android Build & Test** | `.github/workflows/android.yml` | Push & PR to `main`/`master` | Sets up JDK 17, caches Gradle dependencies, compiles debug APK, and runs unit tests. |
+> **Standard Git Repo Policy:** This repository intentionally omits `.github/` CI workflows and Dependabot configs to remain a clean, portable, provider-agnostic Git repository. Run the checks below locally before pushing to `dev` or opening a Merge Request into `main`.
 
 ---
 
-## 2. Running CI Checks Locally
+## 1. Documentation Quality Linter
 
-### Documentation Linter
 ```bash
 python3 scripts/lint-docs.py .
 ```
 
-### Local Unit Tests
+---
+
+## 2. Debug Build & Unit Tests
+
 ```bash
-./gradlew testDebugUnitTest
+./gradlew assembleDebug testDebugUnitTest
 ```
 
-### Android Lint & Static Analysis
+---
+
+## 3. Android Lint & Static Analysis
+
 ```bash
 ./gradlew lintDebug
 ```

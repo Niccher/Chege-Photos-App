@@ -6,15 +6,17 @@ Engineering practices, Jetpack Compose conventions, Room schema migrations, and 
 
 ## 1. Branching & PR Workflow
 
-1. Create a feature branch from `main`:
+This repository maintains two long-lived branches: **`main`** (stable) and **`dev`** (staging). All new work is staged on `dev` and promoted to `main` via Merge/Pull Request.
+
+1. Create a feature branch from `dev`:
    ```bash
-   git checkout -b feat/add-favorite-burst-toggle
+   git checkout -b feat/add-favorite-burst-toggle dev
    ```
 2. Follow conventional commit messages:
    - `feat(ui): add multi-select action bar in PhotoGrid`
    - `fix(sync): retry WorkManager job on HTTP 503 exponential backoff`
    - `docs(android): update WorkManager constraints in android service doc`
-3. Open a Pull Request targeting `main`.
+3. Open a Pull Request targeting **`dev`**.
 
 ---
 

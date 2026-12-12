@@ -1,6 +1,9 @@
 # Setup & Run Guide — Chege Photos Android
 
-This guide explains how to build, install, and run the Chege Photos Android application on a physical device or emulator.
+This guide explains how to clone, build, install, and run the Chege Photos Android application on a physical device or emulator.
+
+> [!IMPORTANT]
+> **Security-First Build Policy:** Prebuilt APKs are intentionally not distributed. Always clone this repository (or download a tagged source `.zip` from GitHub Releases) and build locally on your own machine via Android Studio or Gradle. Building from source guarantees you can audit the code, sign with your own keystore, and avoid third-party binary tampering.
 
 ---
 

@@ -23,7 +23,11 @@ data class CachedPhoto(
     val album_id: Int? = null,
     val created_at: String? = null,
     val updated_at: String? = null,
-    val sha256: String? = null
+    val sha256: String? = null,
+    val ocr_text: String? = null,
+    val ai_caption: String? = null,
+    val audio_transcript: String? = null,
+    val transcript_segments: String? = null
 ) {
     fun toPhoto() = Photo(
         id = id,
@@ -41,7 +45,12 @@ data class CachedPhoto(
         is_favorite = is_favorite.toString(),
         album_id = album_id?.toString(),
         created_at = created_at,
-        updated_at = updated_at
+        updated_at = updated_at,
+        file_hash = sha256,
+        ocr_text = ocr_text,
+        ai_caption = ai_caption,
+        audio_transcript = audio_transcript,
+        transcript_segments = transcript_segments
     )
 }
 
@@ -62,5 +71,9 @@ fun Photo.toCachedPhoto() = CachedPhoto(
     album_id = album_id?.toIntOrNull(),
     created_at = created_at,
     updated_at = updated_at,
-    sha256 = file_hash
+    sha256 = file_hash,
+    ocr_text = ocr_text,
+    ai_caption = ai_caption,
+    audio_transcript = audio_transcript,
+    transcript_segments = transcript_segments
 )

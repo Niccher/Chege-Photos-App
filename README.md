@@ -1,120 +1,84 @@
 # Chege Photos Android App
 
-Native Kotlin Android companion application for the Chege Photos self-hosted photo management platform, built with Jetpack Compose, Room offline caching, and WorkManager background sync.
+> **Status: Active Work in Progress (WIP)** — Started as a personal **hobby project** sized for **families and small groups (~1–20 users)**, Chege Photos is engineered with offline-first Room caching, SHA-256 deduplicated WorkManager sync, and HTTP 206 streaming so it **scales seamlessly as your self-hosted backend grows**. Fellow Android/Kotlin developers and contributors are warmly welcome — see [CONTRIBUTING.md](CONTRIBUTING.md)!
 
-**Stack**: Kotlin 2.0, Jetpack Compose, Material 3, Room, WorkManager, Retrofit 2, OkHttp 3, Okio, ML Kit.  
-**If you only need to build and install the companion APK, this page is enough.** Mobile engineers: [docs/README.md](docs/README.md).
+**Chege Photos App** is the native Android companion client (Android 10+ / API 29–36) for [Chege-Photos-Platform](https://github.com/Niccher/Chege-Photos-Platform), giving you fast mobile backup, multimodal AI search, face clustering, and a biometric Private Vault without third-party clouds.
 
----
+> **Security-First Build Policy:** Prebuilt APKs are intentionally **not** distributed. Always **`git clone`** this repository (or download a tagged source `.zip` from GitHub Releases) and **build locally in Android Studio** so you can verify the source code, sign with your own keystore, and avoid third-party binary tampering.
 
-## What “Running” Looks Like
-
-| Piece | URL / How to open | Purpose / Status |
-|---|---|---|
-| **Companion App** | Android Device / Emulator | Primary mobile client for media browsing and cloud backup |
-| **Debug APK** | `app/build/outputs/apk/debug/app-debug.apk` | Generated debug binary for local testing |
-| **Server Pairing** | Desktop QR Code / Manual URL | Authenticates device via hardware fingerprint and pairing token |
-| **Logcat Stream** | `adb logcat -s "ChegePhotos:*"` | Real-time diagnostic and sync telemetry |
+> **If you only need to build and connect the app, this page is enough.**  
+> Software engineers & contributors: see [docs/README.md](docs/README.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 
-## Prerequisites
+## Tech Stack
 
-* **Android Studio**: Ladybug (2024.2+) or Meerkat (2024.3+)
-* **Java Development Kit (JDK)**: JDK 17 or JDK 21
-* **Android Target**: Android 10+ (API level 29 or higher)
-* **Backend**: Running instance of [Chege Photos Platform](https://github.com/niccher/Chege-Photos-Platform) (e.g. `http://10.0.2.2` on standard port 80 for emulators, or host LAN IP e.g. `http://192.168.x.x` for physical devices).  
-  *(Note: The Android app communicates exclusively with the WebApp gateway on port 80; it has zero direct connections to the ML microservice, Redis, or Qdrant vector engine).*
+| Layer | Technology | What It Does |
+| :--- | :--- | :--- |
+| **UI** | Kotlin + Jetpack Compose (Material 3) | Timeline feed, Albums, People, Multimodal Search, Photo Info Sheet & Private Vault |
+| **Local Cache** | Room SQLite (v7) | Offline cache for photo metadata, Florence-2 AI captions/OCR, Whisper transcripts & pending offline actions |
+| **Background Sync** | WorkManager | 15-minute auto-backup & manual upload with SHA-256 hash deduplication |
+| **Networking & Media** | Retrofit + OkHttp + Coil | Authenticated `/api/v1/` REST calls, image caching & HTTP 206 Range video playback |
+| **Security** | AndroidX Biometric + Encrypted prefs | Local Private Vault lock and Bearer token session management |
 
 ---
 
-## Setup and Run
+## Two-Repo Architecture & Multi-Tenant Isolation
 
-### Option A — Android Studio (Recommended)
+```mermaid
+flowchart LR
+    subgraph Android["Chege-Photos-App (Native Android Client)"]
+        UI["Compose UI\nFeed · Albums · People · Vault"]
+        Room["Room SQLite (v7)\nCachedPhoto · OfflineActions\nLocalSyncRecord"]
+        Sync["WorkManager\nSHA-256 Deduplicated Upload"]
+        Net["Retrofit + OkHttp\nToken Auth (/api/v1/)"]
+        UI <--> Room
+        Sync --> Net
+        UI --> Net
+    end
 
-1. Launch Android Studio.
-2. Select **File → Open** and choose the `Chege_Photos_App` directory.
-3. Allow Gradle to finish syncing dependencies.
-4. Select your connected device or emulator from the device dropdown and click **Run (▶)**.
+    subgraph Platform["Chege-Photos-Platform (Backend Monorepo)"]
+        Caddy["chege-photos-caddy\n(:80/:443 or Dev :11080/:11443)"]
+        Web["chege-photos-web\nPHP 8.4.28 FPM + CI4"]
+        Engines["MinIO S3 · MySQL 8.4\nRedis 7 · Qdrant · FastAPI ML"]
+        Caddy <--> Web
+        Web <--> Engines
+    end
 
-### Option B — Command Line (Gradle & ADB)
+    Net -- REST /api/v1/ --> Caddy
+```
 
+> **Strict Boundary:** This app talks **exclusively** to [Chege-Photos-Platform](https://github.com/Niccher/Chege-Photos-Platform) through `chege-photos-caddy` (`/api/v1/...`). It has **zero** direct connections to FastAPI ML, MySQL, Redis, Qdrant, or MinIO. All data, media streams, and AI search results are strictly scoped to the signed-in user's token.
+
+---
+
+## Quick Start (Clone & Build Locally)
+
+### 1. Prerequisites
+- Android Studio Ladybug+ (JDK 17 or 21) & Android SDK 29–36 (`$ANDROID_HOME`)
+- A running [Chege-Photos-Platform](https://github.com/Niccher/Chege-Photos-Platform) instance:
+  - **Local Multi-App Dev (`deploy-local.sh`, Slot 1):** `http://10.0.2.2:11080/` (emulator) or `https://chegephotos.local:11443/`
+  - **Production / Standalone (`deploy.sh`):** `http://10.0.2.2/` (emulator), `https://chegephotos.local/`, or host LAN IP (`http://192.168.x.x/`)
+
+### 2. Clone, Build & Run in Android Studio
 ```bash
-# 1. Compile debug APK
+git clone https://github.com/Niccher/Chege-Photos-App.git chege-photos-app
+cd chege-photos-app
 ./gradlew assembleDebug
-
-# 2. Install directly onto connected device/emulator
-./gradlew installDebug
-
-# Or install manually via ADB:
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-
-# 3. Launch application
-adb shell am start -n com.niccher.chege_photos_app/.MainActivity
 ```
+Open the cloned folder in **Android Studio** (or run `./gradlew installDebug`) to install on your emulator or Android 10+ device, select a built-in **Quick Preset** (or scan the Web Dashboard QR code) in Server Settings, and sign in.
 
 ---
 
-## Configuration
-
-### Pairing with Your Server
-
-1. Open your **Chege Photos WebApp** in a desktop browser.
-2. Navigate to **User Profile / Settings → Mobile Companion App** and click **Generate Pairing Token**.
-3. Open the Chege Photos Android app and tap **Scan QR Code to Connect**.
-4. Scan the desktop screen code to instantly link your device.  
-   *(Alternatively, tap **Enter Server URL Manually** to input your server domain or local IP).*
-
-For detailed sync preferences, battery limits, and Wi-Fi options, see [docs/user/configuration.md](docs/user/configuration.md).
+## Key Capabilities
+- **Deduplicated Auto-Backup:** `WorkManager` hashes media (`SHA-256`) and checks `POST /api/v1/photos/exists-by-hash` before streaming uploads to private MinIO buckets via WebApp.
+- **Offline-First AI Metadata:** Room v7 caches Florence-2 captions (`ai_caption`), OCR text (`ocr_text`), and Whisper video transcripts (`audio_transcript`, `transcript_segments`).
+- **Multimodal Search:** Unified search across SigLIP 768-d visual similarity, dense captions, OCR, and spoken video dialogue.
+- **Private Vault & People:** Biometric/PIN-protected vault streaming (HTTP 206 Range) and tenant-isolated InsightFace people albums.
 
 ---
 
-## Troubleshooting
-
-* **Cleartext HTTP Blocked**: Android 9+ requires HTTPS or explicit network security exceptions for local IPs.
-* **Camera Opens Blank**: Grant Camera permission in Android Settings → Apps → Chege Photos.
-* **Background Sync Delayed**: Set battery usage to **Unrestricted** to prevent system Doze throttling.
-
-Detailed diagnostic steps and recovery procedures: [docs/user/troubleshooting.md](docs/user/troubleshooting.md).
-
----
-
-## Software Engineers
-
-For architecture, Room database schemas, streaming upload pipelines, and developer workflows, see the **[Engineering Handbook](docs/README.md)**:
-
-* [Architecture Overview](docs/architecture/overview.md)
-* [Network & API Communication](docs/architecture/communication.md)
-* [Data & Storage (Room SQLite & MediaStore)](docs/architecture/data-and-storage.md)
-* [Threat Model & Mobile Security](docs/architecture/threat-model.md)
-* [Android Services (Okio Streaming & WorkManager)](docs/services/android.md)
-* [Local Development & Gradle Tasks](docs/engineering/local-development.md)
-* [Making Changes & Definition of Done](docs/engineering/making-changes.md)
-* [Testing Guide](docs/engineering/testing.md)
-
----
-
-## Ecosystem & Multi-Repo Architecture
-
-```
-[ Chege Photos App ] (Mobile Client)
-         │
-         │ (HTTP/HTTPS / Bearer Token - Standard Port 80)
-         ▼
-[ Chege Photos Platform ] (Unified Backend Monorepo)
- ├── Web App (CI4 / Port 80) ─── MySQL 8.4 (Port 3306) & Redis (Port 6379)
- └── Vision Engine (FastAPI / Port 8000) ─── Qdrant Vector DB (Port 6333)
-```
-
-### Two-Repo Arrangement
-
-| Component | Responsibility | Repository URL | Documentation |
-|---|---|---|---|
-| **Mobile Client** | Jetpack Compose Native Android App | [Chege-Photos-App](https://github.com/niccher/Chege-Photos-App) | [docs/](docs/) |
-| **Backend Monorepo** | Web UI, REST Gateway, Multimodal ML & Qdrant | [Chege-Photos-Platform](https://github.com/niccher/Chege-Photos-Platform) | [docs/](https://github.com/niccher/Chege-Photos-Platform/tree/main/docs) |
-
----
-
-## License
-
-This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.
+## Documentation & Governance
+- **Engineering Handbook:** [docs/README.md](docs/README.md) · **Mobile Architecture:** [docs/architecture/overview.md](docs/architecture/overview.md) · **Setup & Pairing:** [docs/user/setup-and-run.md](docs/user/setup-and-run.md)
+- **Backend Repository:** [Chege-Photos-Platform](https://github.com/Niccher/Chege-Photos-Platform)
+- **Contributing:** [CONTRIBUTING.md](CONTRIBUTING.md) · **Code of Conduct:** [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · **Security:** [SECURITY.md](SECURITY.md) · **License:** [MIT](LICENSE)

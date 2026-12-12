@@ -2,9 +2,67 @@ package com.niccher.chege_photos_app.utils
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 class SessionManager(private val context: Context) {
     private val prefs: SharedPreferences = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+
+    private object TokenEncryptor {
+        private const val KEY_ALIAS = "chege_auth_token_key"
+        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        private const val TRANSFORMATION = "AES/GCM/NoPadding"
+
+        private fun getOrCreateKey(): SecretKey {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            keyStore.getKey(KEY_ALIAS, null)?.let { return it as SecretKey }
+
+            val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+            val keyGenSpec = KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setRandomizedEncryptionRequired(true)
+                .build()
+
+            keyGenerator.init(keyGenSpec)
+            return keyGenerator.generateKey()
+        }
+
+        fun encrypt(plainText: String): String {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+            val iv = cipher.iv
+            val cipherBytes = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
+            val combined = ByteArray(iv.size + cipherBytes.size)
+            System.arraycopy(iv, 0, combined, 0, iv.size)
+            System.arraycopy(cipherBytes, 0, combined, iv.size, cipherBytes.size)
+            return Base64.encodeToString(combined, Base64.NO_WRAP)
+        }
+
+        fun decrypt(encodedText: String): String? {
+            return try {
+                val combined = Base64.decode(encodedText, Base64.NO_WRAP)
+                if (combined.size < 12) return null
+                val iv = combined.copyOfRange(0, 12)
+                val cipherBytes = combined.copyOfRange(12, combined.size)
+                val cipher = Cipher.getInstance(TRANSFORMATION)
+                val spec = GCMParameterSpec(128, iv)
+                cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), spec)
+                String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
+            } catch (e: Exception) {
+                null
+            }
+        }
+    }
 
     companion object {
         private const val PREF_NAME = "auth_prefs"
@@ -32,11 +90,20 @@ class SessionManager(private val context: Context) {
     }
 
     fun saveAuthToken(token: String) {
-        prefs.edit().putString(KEY_TOKEN, token).apply()
+        val encrypted = TokenEncryptor.encrypt(token)
+        prefs.edit().putString(KEY_TOKEN, encrypted).apply()
     }
 
     fun getAuthToken(): String? {
-        return prefs.getString(KEY_TOKEN, null)
+        val raw = prefs.getString(KEY_TOKEN, null) ?: return null
+        val decrypted = TokenEncryptor.decrypt(raw)
+        return if (decrypted != null) {
+            decrypted
+        } else {
+            // Re-encrypt legacy unencrypted token
+            saveAuthToken(raw)
+            raw
+        }
     }
 
     fun saveUserProfile(id: Int, email: String, username: String? = null, created_at: String? = null, last_upload: String? = null) {

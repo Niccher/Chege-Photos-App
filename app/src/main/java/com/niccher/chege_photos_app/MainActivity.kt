@@ -326,7 +326,7 @@ fun MainScreen(
     val sessionManager = remember { SessionManager(context) }
     val sharedPrefs = remember { context.getSharedPreferences("chege_photos_prefs", android.content.Context.MODE_PRIVATE) }
     
-    var serverUrl by remember { mutableStateOf(ApiClient.normalizeUrl(sharedPrefs.getString("server_url", "https://chege-photos-webapp-production.up.railway.app/") ?: "")) }
+    var serverUrl by remember { mutableStateOf(ApiClient.normalizeUrl(sharedPrefs.getString("server_url", ApiClient.DEFAULT_BASE_URL) ?: ApiClient.DEFAULT_BASE_URL)) }
     var isLoggedIn by remember { mutableStateOf(sessionManager.isLoggedIn()) }
     LaunchedEffect(Unit) {
         ApiClient.onUnauthorizedCallback = {
@@ -2462,9 +2462,21 @@ private fun ServerSettingsSection(
                     leadingIcon = { Icon(Icons.Default.Cloud, null, tint = MaterialTheme.colorScheme.primary) },
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                     shape = RoundedCornerShape(12.dp), singleLine = true,
-                    placeholder = { Text("e.g. 192.168.1.50:2283 or https://photos.example.com") },
+                    placeholder = { Text("e.g. 10.0.2.2:11080 or https://chegephotos.local:11443") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next)
                 )
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(ApiClient.LOCAL_DEV_PRESETS) { preset ->
+                        SuggestionChip(
+                            onClick = { onUrlChange(preset.url) },
+                            label = { Text(preset.label, style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
             }
         }
     }
@@ -3571,17 +3583,15 @@ fun ProfileScreen(sessionManager: com.niccher.chege_photos_app.utils.SessionMana
                     var checked by remember { mutableStateOf(sessionManager.isBiometricEnabled()) }
                     Switch(
                         checked = checked,
-                        onCheckedChange = { 
-                            if (it) {
-                                showBiometricPrompt(context as FragmentActivity) { success ->
+                        onCheckedChange = { targetState ->
+                            val activity = context as? FragmentActivity
+                            if (activity != null) {
+                                showBiometricPrompt(activity) { success ->
                                     if (success) {
-                                        sessionManager.setBiometricEnabled(true)
-                                        checked = true
+                                        sessionManager.setBiometricEnabled(targetState)
+                                        checked = targetState
                                     }
                                 }
-                            } else {
-                                sessionManager.setBiometricEnabled(false)
-                                checked = false
                             }
                         }
                     )
@@ -4072,6 +4082,75 @@ fun PhotoDetailsBottomSheet(
                 style = MaterialTheme.typography.headlineSmall,
                 color = MaterialTheme.colorScheme.primary
             )
+
+            if (!photo.ai_caption.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            text = "AI Description (Florence-2)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = photo.ai_caption,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            }
+
+            if (!photo.audio_transcript.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.5f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            text = "Video Transcript (Whisper Large-v3-Turbo)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.tertiary
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = photo.audio_transcript,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            }
+
+            if (!photo.ocr_text.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            text = "Detected Text (OCR)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = photo.ocr_text,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
             
             Spacer(modifier = Modifier.height(16.dp))
 
@@ -4464,11 +4543,33 @@ fun ServerConfigScreen(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
                     singleLine = true,
-                    placeholder = { Text("e.g. 192.168.1.50:2283 or https://photos.example.com") },
+                    placeholder = { Text("e.g. 10.0.2.2:11080 or https://chegephotos.local:11443") },
                     keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
                         keyboardType = androidx.compose.ui.text.input.KeyboardType.Uri
                     )
                 )
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "Quick Presets (deploy-local.sh uses Slot 1: 11080 / 11443)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(ApiClient.LOCAL_DEV_PRESETS) { preset ->
+                        SuggestionChip(
+                            onClick = {
+                                url = preset.url
+                                testResult = null
+                            },
+                            label = { Text(preset.label, style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
 
                 Spacer(modifier = Modifier.height(16.dp))
 
