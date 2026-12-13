@@ -79,7 +79,7 @@ interface OfflineActionDao {
     suspend fun deleteActionById(localId: Long)
 }
 
-@Database(entities = [CachedPhoto::class, OfflineAction::class, LocalSyncRecord::class], version = 7, exportSchema = false)
+@Database(entities = [CachedPhoto::class, OfflineAction::class, LocalSyncRecord::class], version = 7, exportSchema = true)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun photoDao(): PhotoDao
     abstract fun offlineActionDao(): OfflineActionDao
