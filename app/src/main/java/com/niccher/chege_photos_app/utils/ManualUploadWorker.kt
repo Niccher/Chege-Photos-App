@@ -10,7 +10,11 @@ import com.niccher.chege_photos_app.repository.LocalPhoto
 import com.niccher.chege_photos_app.repository.PhotoRepository
 import com.niccher.chege_photos_app.repository.PhotoSyncResult
 import java.io.File
+import com.niccher.chege_photos_app.showPausedUploadNotification
 import com.niccher.chege_photos_app.showUploadNotification
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 
 
 import android.os.PowerManager
@@ -36,6 +40,12 @@ class ManualUploadWorker(
             bucketName: String? = null
         ) {
             if (photos.isEmpty()) return
+
+            // Explicit manual upload resumes uploading and clears any stale paused queue
+            val appContext = context.applicationContext
+            SessionManager(appContext).setUploadsPaused(false)
+            UploadControlManager.clearPausedManualQueue(appContext)
+            UploadControlManager.syncState(appContext)
 
             val totalBytes = photos.sumOf { it.size }
             val queueDir = File(context.cacheDir, "upload_queues").apply { mkdirs() }
@@ -140,6 +150,21 @@ class ManualUploadWorker(
             .setContentText("$bytesInfo$fileDetail")
             .setSubText("$percentage%")
             .setProgress(100, percentage, false)
+            .addAction(
+                android.R.drawable.ic_media_pause,
+                "Pause",
+                UploadActionReceiver.pausePendingIntent(context)
+            )
+            .addAction(
+                android.R.drawable.ic_media_next,
+                "Skip",
+                UploadActionReceiver.skipPendingIntent(context)
+            )
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "Cancel",
+                UploadActionReceiver.cancelPendingIntent(context)
+            )
             .build()
 
         return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
@@ -240,6 +265,20 @@ class ManualUploadWorker(
                 return Result.success()
             }
 
+            if (sessionManager.isUploadsPaused()) {
+                Log.d(TAG, "Uploads are paused before batch start. Saving $total items for resume.")
+                UploadControlManager.savePausedManualQueue(context, photosToUpload, albumId, bucketName)
+                showPausedUploadNotification(context, uploadedCount = 0, totalCount = total)
+                return Result.success(
+                    workDataOf(
+                        "paused" to true,
+                        "succeeded" to 0,
+                        "failed" to 0,
+                        "total" to total
+                    )
+                )
+            }
+
             val totalBytes = inputData.getLong("total_bytes", photosToUpload.sumOf { it.size }).let {
                 if (it <= 0L) photosToUpload.sumOf { p -> p.size } else it
             }
@@ -255,6 +294,8 @@ class ManualUploadWorker(
             var failedCount = 0
             var consecutiveNetworkFailures = 0
             var uploadedBytes = 0L
+            var currentIndex = 0
+            UploadControlManager.updatePendingQueue(photosToUpload)
             
             // Show initial notification
             showUploadNotification(
@@ -269,8 +310,24 @@ class ManualUploadWorker(
                 bucketName = bucketName
             )
 
+            try {
             for ((i, localPhoto) in photosToUpload.withIndex()) {
-                if (isStopped) {
+                currentIndex = i
+                if (isStopped || sessionManager.isUploadsPaused()) {
+                    if (sessionManager.isUploadsPaused()) {
+                        val remaining = photosToUpload.drop(i)
+                        Log.d(TAG, "Manual upload paused by user ($successCount/$total uploaded, ${remaining.size} remaining).")
+                        UploadControlManager.savePausedManualQueue(context, remaining, albumId, bucketName)
+                        showPausedUploadNotification(context, uploadedCount = successCount, totalCount = total)
+                        return Result.success(
+                            workDataOf(
+                                "paused" to true,
+                                "succeeded" to successCount,
+                                "failed" to failedCount,
+                                "total" to total
+                            )
+                        )
+                    }
                     Log.d(TAG, "Upload worker was stopped/cancelled.")
                     val unattempted = (total - (successCount + failedCount)).coerceAtLeast(0)
                     showUploadNotification(
@@ -290,10 +347,23 @@ class ManualUploadWorker(
                 val photoSize = localPhoto.size
 
                 // Update progress in database / state
+                val baseOverall = if (totalBytes > 0) (uploadedBytes.toFloat() / totalBytes) else (i.toFloat() / total)
+                UploadControlManager.updateActiveProgress(
+                    ActiveUploadItem(
+                        uri = localPhoto.uri.toString(),
+                        name = name,
+                        size = photoSize,
+                        fileProgress = 0f,
+                        overallProgress = baseOverall,
+                        currentIndex = i + 1,
+                        totalCount = total,
+                        isManual = true
+                    )
+                )
                 setProgress(workDataOf(
                     "current" to (successCount + failedCount),
                     "total" to total,
-                    "progress" to if (totalBytes > 0) (uploadedBytes.toFloat() / totalBytes) else (i.toFloat() / total),
+                    "progress" to baseOverall,
                     "current_name" to name,
                     "status" to "uploading"
                 ))
@@ -311,34 +381,74 @@ class ManualUploadWorker(
                     bucketName = bucketName
                 )
 
-                // Sync the photo
+                // Sync the photo inside a per-file cancellable child job so "Skip" aborts only this item
                 var lastProgressNotifyTime = 0L
-                val syncResult = repository.syncPhoto(localPhoto, albumId = albumId) { progress ->
-                    val inProgressBytes = (photoSize * progress).toLong()
-                    val liveBytes = uploadedBytes + inProgressBytes
-                    val overallProgress = if (totalBytes > 0) (liveBytes.toFloat() / totalBytes) else (i.toFloat() + progress) / total
-                    setProgressAsync(workDataOf(
-                        "current" to (successCount + failedCount),
-                        "total" to total,
-                        "progress" to overallProgress,
-                        "current_name" to name,
-                        "status" to "uploading"
-                    ))
-                    val now = System.currentTimeMillis()
-                    if (now - lastProgressNotifyTime >= 600L) {
-                        lastProgressNotifyTime = now
-                        showUploadNotification(
-                            context = context,
-                            current = i + 1,
-                            total = total,
-                            uploadedBytes = liveBytes,
-                            totalBytes = totalBytes,
-                            isFinished = false,
-                            failedCount = failedCount,
-                            currentFileName = name,
-                            bucketName = bucketName
-                        )
+                val uriStr = localPhoto.uri.toString()
+                var syncResult: PhotoSyncResult? = null
+                var wasSkipped = false
+
+                if (UploadControlManager.consumeSkipRequest(uriStr)) {
+                    wasSkipped = true
+                } else {
+                    coroutineScope {
+                        val fileJob = launch {
+                            syncResult = repository.syncPhoto(localPhoto, albumId = albumId) { progress ->
+                                val inProgressBytes = (photoSize * progress).toLong()
+                                val liveBytes = uploadedBytes + inProgressBytes
+                                val overallProgress = if (totalBytes > 0) (liveBytes.toFloat() / totalBytes) else (i.toFloat() + progress) / total
+                                UploadControlManager.updateActiveProgress(
+                                    ActiveUploadItem(
+                                        uri = uriStr,
+                                        name = name,
+                                        size = photoSize,
+                                        fileProgress = progress,
+                                        overallProgress = overallProgress,
+                                        currentIndex = i + 1,
+                                        totalCount = total,
+                                        isManual = true
+                                    )
+                                )
+                                setProgressAsync(workDataOf(
+                                    "current" to (successCount + failedCount),
+                                    "total" to total,
+                                    "progress" to overallProgress,
+                                    "current_name" to name,
+                                    "status" to "uploading"
+                                ))
+                                val now = System.currentTimeMillis()
+                                if (now - lastProgressNotifyTime >= 600L) {
+                                    lastProgressNotifyTime = now
+                                    showUploadNotification(
+                                        context = context,
+                                        current = i + 1,
+                                        total = total,
+                                        uploadedBytes = liveBytes,
+                                        totalBytes = totalBytes,
+                                        isFinished = false,
+                                        failedCount = failedCount,
+                                        currentFileName = name,
+                                        bucketName = bucketName
+                                    )
+                                }
+                            }
+                        }
+                        UploadControlManager.registerActiveFileJob(uriStr, fileJob)
+                        try {
+                            fileJob.join()
+                        } finally {
+                            UploadControlManager.clearActiveFileJob(uriStr, fileJob)
+                        }
                     }
+                    if (UploadControlManager.consumeSkipRequest(uriStr)) {
+                        wasSkipped = true
+                    }
+                }
+
+                if (wasSkipped) {
+                    Log.i(TAG, "Skipped $name for this batch; advancing to next item.")
+                    UploadControlManager.recordSkippedItem(localPhoto)
+                    currentIndex = i + 1
+                    continue
                 }
 
                 if (syncResult is PhotoSyncResult.Success) {
@@ -346,8 +456,10 @@ class ManualUploadWorker(
                     uploadedBytes += photoSize
                     consecutiveNetworkFailures = 0
                     sessionManager.updateLastUpload()
+                    currentIndex = i + 1
                 } else {
                     failedCount++
+                    currentIndex = i + 1
                     val errMsg = (syncResult as? PhotoSyncResult.Error)?.message ?: "Unknown error"
                     Log.e(TAG, "Failed to sync photo $name ($failedCount failed so far): $errMsg")
                     
@@ -376,6 +488,19 @@ class ManualUploadWorker(
                     }
                 }
             }
+            } catch (ce: CancellationException) {
+                if (sessionManager.isUploadsPaused()) {
+                    val remaining = photosToUpload.drop(currentIndex)
+                    Log.d(TAG, "Manual upload cancelled due to pause; saving ${remaining.size} remaining item(s).")
+                    UploadControlManager.savePausedManualQueue(context, remaining, albumId, bucketName)
+                    showPausedUploadNotification(context, uploadedCount = successCount, totalCount = total)
+                }
+                throw ce
+            }
+
+            UploadControlManager.updateActiveProgress(null)
+            UploadControlManager.updatePendingQueue(emptyList())
+            UploadControlManager.clearPausedManualQueue(context)
 
             // Show finished notification with exact success and failure counts
             showUploadNotification(
@@ -399,6 +524,7 @@ class ManualUploadWorker(
                 "total_bytes" to totalBytes
             ))
         } finally {
+            UploadControlManager.updateActiveProgress(null)
             try {
                 if (wakeLock?.isHeld == true) {
                     wakeLock.release()

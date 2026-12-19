@@ -3,51 +3,76 @@
 .env.*
 !.env.example
 
-# IDEs
+# IDEs & Editors
 .idea/
 .vscode/
 *.swp
 *.swo
+*~
+.navigation/
 
-# Dependencies
+# Dependencies & Script Caches
 vendor/
 node_modules/
 __pycache__/
-*.pyc
+*.py[cod]
 .venv/
 venv/
 env/
+.ruff_cache/
+.pytest_cache/
 
-# Build
+# Build Outputs (Preserve Gradle wrapper JAR)
 build/
 dist/
 *.apk
+*.ap_
 *.aab
+*.dex
+*.class
 *.jar
+!gradle/wrapper/gradle-wrapper.jar
 *.war
 
-# Logs and DB
+# Logs, Profiling & Local DB
 logs/
 *.log
+*.hprof
+*.jfr
 *.sqlite
 *.sqlite3
+*.db
+*.bak
+*.tmp
+*.orig
 
-# OS
-.DS_Store
-Thumbs.db
-
-# Android / Gradle
+# Android / Gradle / Kotlin / Docs
 .gradle/
 .kotlin/
 local.properties
 *.iml
 .cxx/
+.externalNativeBuild/
 capture/
+captures/
 app/build/
+lint-results*.html
+lint-results*.xml
 site/
 
-# Signing Secrets (NEVER commit)
+# Signing & Service Secrets (NEVER commit)
 *.jks
 *.keystore
+*.p12
+*.pfx
+*.pem
+*.key
 keystore.properties
+signing.properties
 google-services.json
+service-account*.json
+
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini

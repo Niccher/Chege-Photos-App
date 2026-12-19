@@ -39,7 +39,8 @@ object ApiClient {
     private val logging = HttpLoggingInterceptor { msg ->
         android.util.Log.v("OKHTTP", msg)
     }.apply {
-        level = HttpLoggingInterceptor.Level.BODY
+        // Use HEADERS instead of BODY so large media uploads are never buffered into Android RAM
+        level = HttpLoggingInterceptor.Level.HEADERS
     }
 
     // ── URL normalisation ────────────────────────────────────────────────────

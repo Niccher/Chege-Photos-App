@@ -1,27 +1,61 @@
-# Environments
+# Git & Repo Metadata
+.git/
+.github/
+.gitignore
+.dockerignore
+.editorconfig
+
+# Environments & Signing Secrets
 .env
 .env.*
+local.properties
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+keystore.properties
+signing.properties
+google-services.json
+service-account*.json
 
-# IDEs
+# IDEs & OS
 .idea/
 .vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
 
-# Git
-.git/
-.gitignore
+# Documentation & Generated Sites
+docs/
+site/
+mkdocs.yml
+*.md
 
-# Dependencies
+# Dependencies & Caches
 vendor/
 node_modules/
 __pycache__/
-*.pyc
+*.py[cod]
 .venv/
 venv/
 env/
+.gradle/
+.kotlin/
+.cxx/
+.externalNativeBuild/
 
-# Build
+# Build Outputs & Logs
 build/
+app/build/
 dist/
-
-# OS
-.DS_Store
+capture/
+captures/
+*.apk
+*.aab
+*.hprof
+*.log

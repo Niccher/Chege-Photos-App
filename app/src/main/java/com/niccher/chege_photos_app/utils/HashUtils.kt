@@ -9,7 +9,7 @@ object HashUtils {
     fun calculateSha256(context: Context, uri: Uri): String? {
         return try {
             val digest = MessageDigest.getInstance("SHA-256")
-            context.contentResolver.openInputStream(uri)?.use { inputStream ->
+            MediaLocationUtils.openOriginalInputStream(context, uri)?.use { inputStream ->
                 val buffer = ByteArray(65536)
                 var bytesRead = inputStream.read(buffer)
                 while (bytesRead != -1) {

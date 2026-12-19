@@ -18,3 +18,34 @@ data class UploadResponse(
             message?.toString()
         }
 }
+
+@Serializable
+data class ChunkedInitResponse(
+    val status: String? = null,
+    val message: String? = null,
+    val upload_id: String? = null,
+    val chunk_size: Long = 8_388_608L,
+    val total_parts: Int = 1,
+    val expires_in: Int = 86400,
+    val is_duplicate: Boolean = false,
+    val id: Int? = null
+)
+
+@Serializable
+data class ChunkedPartResponse(
+    val status: String? = null,
+    val message: String? = null,
+    val part_number: Int? = null,
+    val etag: String? = null,
+    val bytes: Long? = null,
+    val uploaded_parts: List<Int> = emptyList()
+)
+
+@Serializable
+data class ChunkedStatusResponse(
+    val status: String? = null,
+    val upload_id: String? = null,
+    val chunk_size: Long = 8_388_608L,
+    val total_parts: Int = 1,
+    val uploaded_parts: List<Int> = emptyList()
+)

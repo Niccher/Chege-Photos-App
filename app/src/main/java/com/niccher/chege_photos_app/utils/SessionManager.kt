@@ -79,6 +79,7 @@ class SessionManager(private val context: Context) {
         private const val KEY_CONFIG_ALLOWED_EXTS = "cfg_allowed_exts"
         private const val KEY_CONFIG_APP_NAME = "cfg_app_name"
         private const val KEY_CONFIG_PHOTO_EDITING = "cfg_photo_editing"
+        private const val KEY_UPLOADS_PAUSED = "uploads_paused"
     }
 
     fun saveTheme(theme: String) {
@@ -180,9 +181,19 @@ class SessionManager(private val context: Context) {
         prefs.edit().putStringSet("backup_selected_folders", folders).apply()
     }
 
+    fun isUploadsPaused(): Boolean {
+        return prefs.getBoolean(KEY_UPLOADS_PAUSED, false)
+    }
+
+    fun setUploadsPaused(paused: Boolean) {
+        prefs.edit().putBoolean(KEY_UPLOADS_PAUSED, paused).apply()
+    }
+
     fun saveServerConfig(config: com.niccher.chege_photos_app.models.ServerConfigData) {
         prefs.edit()
             .putInt(KEY_CONFIG_MAX_UPLOAD_MB, config.max_upload_size_mb)
+            .putLong("config_chunk_size_bytes", config.chunk_size_bytes.coerceAtLeast(5_242_880L))
+            .putLong("config_chunk_threshold_bytes", config.chunk_threshold_bytes.coerceAtLeast(5_242_880L))
             .putString(KEY_CONFIG_ALLOWED_EXTS, config.allowed_extensions)
             .putString(KEY_CONFIG_APP_NAME, config.app_name ?: "Chege Photos")
             .putBoolean(KEY_CONFIG_PHOTO_EDITING, config.capabilities?.photo_editing ?: false)
@@ -191,6 +202,14 @@ class SessionManager(private val context: Context) {
 
     fun getMaxUploadSizeMb(): Int {
         return prefs.getInt(KEY_CONFIG_MAX_UPLOAD_MB, 500)
+    }
+
+    fun getChunkSizeBytes(): Long {
+        return prefs.getLong("config_chunk_size_bytes", 8_388_608L).coerceAtLeast(5_242_880L)
+    }
+
+    fun getChunkThresholdBytes(): Long {
+        return prefs.getLong("config_chunk_threshold_bytes", 10_485_760L).coerceAtLeast(5_242_880L)
     }
 
     fun getAllowedExtensions(): List<String> {

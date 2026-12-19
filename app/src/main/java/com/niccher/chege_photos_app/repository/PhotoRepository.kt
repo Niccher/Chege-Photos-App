@@ -73,6 +73,14 @@ class PhotoRepository(private val context: Context) {
 
     val photosRefreshTrigger = kotlinx.coroutines.flow.MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
+    fun observeUploadedUris(): Flow<Set<String>> {
+        return localSyncDao.observeUploadedUris().map { it.toHashSet() }
+    }
+
+    fun observeUploadedRecords(): Flow<List<com.niccher.chege_photos_app.data.LocalSyncRecord>> {
+        return localSyncDao.observeUploadedRecords()
+    }
+
     suspend fun getLocalPhotos(): List<LocalPhoto> = withContext(Dispatchers.IO) {
         val photos = mutableListOf<LocalPhoto>()
         val cachedSha256Set = try {
@@ -292,7 +300,8 @@ class PhotoRepository(private val context: Context) {
                 val cached = photoDao.getPhotoBySha256(sha256)
                 if (cached != null) {
                     Log.i(tag, "Photo ${photo.name} matches local cached hash, skipping upload.")
-                    localSyncDao.markAsUploaded(photo.uri.toString(), sha256)
+                    localSyncDao.upsertUploaded(photo.uri.toString(), sha256, photo.size)
+                    com.niccher.chege_photos_app.utils.UploadControlManager.recordUploadedItem(photo)
                     return@withContext PhotoSyncResult.Success
                 }
 
@@ -301,7 +310,8 @@ class PhotoRepository(private val context: Context) {
                     val checkResponse = ApiClient.getPhotoService(context).checkPhotoExistsByHash(sha256)
                     if (checkResponse.isSuccessful && checkResponse.body()?.status == "success") {
                         Log.i(tag, "Photo ${photo.name} matches server hash, skipping upload.")
-                        localSyncDao.markAsUploaded(photo.uri.toString(), sha256)
+                        localSyncDao.upsertUploaded(photo.uri.toString(), sha256, photo.size)
+                        com.niccher.chege_photos_app.utils.UploadControlManager.recordUploadedItem(photo)
                         return@withContext PhotoSyncResult.Success
                     }
                 } catch (e: Exception) {
@@ -309,19 +319,40 @@ class PhotoRepository(private val context: Context) {
                 }
             }
 
-            val body = if (photo.file?.exists() == true) {
-                Log.v(tag, "Reading from file: ${photo.file?.absolutePath}")
+            val deviceId = DeviceFingerprint.getDeviceId(context)
+            val service = ApiClient.getPhotoService(context)
+            val chunkThreshold = sessionManager.getChunkThresholdBytes()
+
+            if (photo.size > chunkThreshold) {
+                Log.d(tag, "Using resumable chunked upload for ${photo.name} (${photo.size} bytes > threshold $chunkThreshold)")
+                return@withContext syncPhotoChunked(
+                    photo = photo,
+                    mime = mime,
+                    sha256 = sha256,
+                    deviceId = deviceId,
+                    albumId = albumId,
+                    preferredChunkSize = sessionManager.getChunkSizeBytes(),
+                    service = service,
+                    onProgress = onProgress
+                )
+            }
+
+            // Prefer MediaStore Content URI with setRequireOriginal() so Android 10+ does not strip GPS EXIF
+            val preferOriginalUri = com.niccher.chege_photos_app.utils.MediaLocationUtils.isMediaStoreUri(photo.uri)
+            val body = if (!preferOriginalUri && photo.file?.exists() == true) {
+                Log.v(tag, "Reading from file: ${photo.file.absolutePath}")
                 val requestBody = photo.file.asRequestBody(mime.toMediaTypeOrNull())
                 val monitoredBody = if (onProgress != null) {
                     com.niccher.chege_photos_app.utils.ProgressRequestBody(requestBody, onProgress)
                 } else requestBody
                 MultipartBody.Part.createFormData("file", photo.name, monitoredBody)
             } else {
-                Log.v(tag, "Streaming from content URI: ${photo.uri}")
+                Log.v(tag, "Streaming original bytes from content URI: ${photo.uri}")
                 val requestBody = com.niccher.chege_photos_app.utils.ContentUriRequestBody(
-                    context.contentResolver,
-                    photo.uri,
-                    mime.toMediaTypeOrNull()
+                    contentResolver = context.contentResolver,
+                    uri = photo.uri,
+                    contentType = mime.toMediaTypeOrNull(),
+                    context = context
                 )
                 val monitoredBody = if (onProgress != null) {
                     com.niccher.chege_photos_app.utils.ProgressRequestBody(requestBody, onProgress)
@@ -329,7 +360,6 @@ class PhotoRepository(private val context: Context) {
                 MultipartBody.Part.createFormData("file", photo.name, monitoredBody)
             }
 
-            val deviceId = DeviceFingerprint.getDeviceId(context)
             val deviceIdPart = MultipartBody.Part.createFormData("device_id", deviceId)
             val fingerprint = DeviceFingerprint.getFingerprint()
             val fingerprintPart = MultipartBody.Part.createFormData("device_fingerprint", fingerprint)
@@ -337,7 +367,6 @@ class PhotoRepository(private val context: Context) {
 
             val albumPart = albumId?.let { MultipartBody.Part.createFormData("album_id", it) }
 
-            val service = ApiClient.getPhotoService(context)
             Log.d(tag, "Sending POST api/upload for ${photo.name}...")
             val response = service.uploadPhoto(body, deviceIdPart, fingerprintPart, albumPart)
             Log.d(tag, "Response HTTP ${response.code()}: ${response.message()}")
@@ -359,22 +388,26 @@ class PhotoRepository(private val context: Context) {
                     val msg = uploadResponse?.messageText ?: "OK"
                     Log.i(tag, "Upload SUCCESS: ${photo.name} — $msg")
                     
-                    // Save uploaded metadata to local DB cache to prevent duplicate scan
+                    // Save uploaded metadata (including extracted EXIF/GPS) to local DB cache
                     if (sha256 != null) {
                         try {
                             val photoId = uploadResponse?.id?.toString() ?: java.util.UUID.randomUUID().toString()
+                            val localMeta = if (mime.startsWith("image/")) {
+                                com.niccher.chege_photos_app.utils.ExifMetadataExtractor.extractFromLocal(context, photo.uri, photo.file)
+                            } else null
                             val cachedPhoto = com.niccher.chege_photos_app.models.CachedPhoto(
                                 id = photoId,
                                 filename = photo.name,
                                 path = photo.file?.absolutePath ?: photo.uri.toString(),
                                 thumbnail_path = null,
                                 size = photo.size.toString(),
-                                taken_at = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date()),
-                                width = null,
-                                height = null,
-                                latitude = null,
-                                longitude = null,
-                                exif_data = null,
+                                taken_at = localMeta?.capturedDateTime?.replaceFirst(':', '-')?.replaceFirst(':', '-')
+                                    ?: java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date()),
+                                width = localMeta?.width,
+                                height = localMeta?.height,
+                                latitude = localMeta?.latitude?.toString(),
+                                longitude = localMeta?.longitude?.toString(),
+                                exif_data = localMeta?.let { com.niccher.chege_photos_app.utils.ExifMetadataExtractor.toExifJson(it) },
                                 mime_type = mime,
                                 is_favorite = 0,
                                 album_id = albumId?.toIntOrNull(),
@@ -388,19 +421,206 @@ class PhotoRepository(private val context: Context) {
                         }
                     }
 
-                    localSyncDao.markAsUploaded(photo.uri.toString(), sha256)
+                    localSyncDao.upsertUploaded(photo.uri.toString(), sha256, photo.size)
+                    com.niccher.chege_photos_app.utils.UploadControlManager.recordUploadedItem(photo)
                     photosRefreshTrigger.tryEmit(Unit)
                     PhotoSyncResult.Success
                 } else {
-                    val errMsg = authResponse?.messageText ?: "Unknown error"
+                    val errMsg = uploadResponse?.messageText ?: "Unknown error"
                     Log.w(tag, "Upload returned error status: $errMsg")
                     PhotoSyncResult.Error(errMsg)
                 }
             }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (e: Exception) {
             lastServerCheckFailureTime = System.currentTimeMillis()
             Log.e(tag, "Upload EXCEPTION for ${photo.name}: ${e.localizedMessage}", e)
             PhotoSyncResult.Error(e.localizedMessage ?: "Unknown exception")
+        }
+    }
+
+    private suspend fun syncPhotoChunked(
+        photo: LocalPhoto,
+        mime: String,
+        sha256: String?,
+        deviceId: String,
+        albumId: String?,
+        preferredChunkSize: Long,
+        service: com.niccher.chege_photos_app.network.PhotoService,
+        onProgress: ((Float) -> Unit)?
+    ): PhotoSyncResult {
+        val tag = "UPLOAD_CHUNKED"
+        var uploadId: String? = null
+        try {
+            val initResp = service.initChunkedUpload(
+                filename = photo.name,
+                size = photo.size,
+                mimeType = mime,
+                sha256 = sha256,
+                chunkSize = preferredChunkSize,
+                deviceId = deviceId,
+                albumId = albumId
+            )
+
+            if (!initResp.isSuccessful) {
+                val errBody = initResp.errorBody()?.string() ?: "HTTP ${initResp.code()}"
+                Log.e(tag, "Chunked init FAILED for ${photo.name}: $errBody")
+                return PhotoSyncResult.Error(errBody)
+            }
+
+            val initBody = initResp.body()
+            if (initBody == null || initBody.status != "success") {
+                return PhotoSyncResult.Error(initBody?.message ?: "Chunked upload init failed")
+            }
+
+            if (initBody.is_duplicate) {
+                Log.i(tag, "Chunked init dedup hit for ${photo.name} (id=${initBody.id})")
+                onProgress?.invoke(1f)
+                localSyncDao.upsertUploaded(photo.uri.toString(), sha256, photo.size)
+                com.niccher.chege_photos_app.utils.UploadControlManager.recordUploadedItem(photo)
+                photosRefreshTrigger.tryEmit(Unit)
+                return PhotoSyncResult.Success
+            }
+
+            uploadId = initBody.upload_id
+                ?: return PhotoSyncResult.Error("Server did not return upload_id")
+            val chunkSize = initBody.chunk_size.coerceAtLeast(5_242_880L)
+            val totalParts = initBody.total_parts.coerceAtLeast(1)
+
+            var completedBytes = 0L
+            for (partNumber in 1..totalParts) {
+                val offset = (partNumber - 1).toLong() * chunkSize
+                val partLen = kotlin.math.min(chunkSize, photo.size - offset)
+                if (partLen <= 0L) break
+
+                var partSucceeded = false
+                var lastPartErr = "Part $partNumber failed"
+
+                for (attempt in 1..3) {
+                    try {
+                        val preferOriginalUri = com.niccher.chege_photos_app.utils.MediaLocationUtils.isMediaStoreUri(photo.uri)
+                        val sliceBody = com.niccher.chege_photos_app.utils.ChunkSliceRequestBody(
+                            file = if (preferOriginalUri) null else photo.file?.takeIf { it.exists() },
+                            contentResolver = context.contentResolver,
+                            uri = photo.uri,
+                            offset = offset,
+                            length = partLen,
+                            context = context
+                        )
+                        val monitoredBody = if (onProgress != null) {
+                            com.niccher.chege_photos_app.utils.ProgressRequestBody(sliceBody) { partFraction ->
+                                val liveBytes = completedBytes + (partLen * partFraction).toLong()
+                                onProgress((liveBytes.toFloat() / photo.size.toFloat()).coerceIn(0f, 0.99f))
+                            }
+                        } else {
+                            sliceBody
+                        }
+
+                        val partResp = service.uploadChunkPart(uploadId, partNumber, monitoredBody)
+                        if (partResp.isSuccessful && partResp.body()?.status == "success") {
+                            partSucceeded = true
+                            break
+                        }
+
+                        val code = partResp.code()
+                        lastPartErr = partResp.errorBody()?.string() ?: "HTTP $code on part $partNumber"
+                        if (code in 400..499 && code != 429) {
+                            break // Do not retry non-rate-limit 4xx
+                        }
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        lastPartErr = "${e::class.java.simpleName}: ${e.localizedMessage ?: "part error"}"
+                        Log.w(tag, "Part $partNumber/$totalParts attempt $attempt failed: $lastPartErr")
+                    }
+
+                    if (attempt < 3) {
+                        kotlinx.coroutines.delay(1000L * (1L shl (attempt - 1)))
+                    }
+                }
+
+                if (!partSucceeded) {
+                    try {
+                        service.abortChunkedUpload(uploadId)
+                    } catch (_: Exception) {
+                    }
+                    return PhotoSyncResult.Error(lastPartErr)
+                }
+
+                completedBytes += partLen
+                onProgress?.invoke((completedBytes.toFloat() / photo.size.toFloat()).coerceIn(0f, 0.99f))
+            }
+
+            val completeResp = service.completeChunkedUpload(uploadId)
+            if (!completeResp.isSuccessful) {
+                val errBody = completeResp.errorBody()?.string() ?: "HTTP ${completeResp.code()}"
+                return PhotoSyncResult.Error(errBody)
+            }
+
+            val completeBody = completeResp.body()
+            if (completeBody?.status != "success") {
+                return PhotoSyncResult.Error(completeBody?.messageText ?: "Chunked complete failed")
+            }
+
+            onProgress?.invoke(1f)
+            if (sha256 != null) {
+                try {
+                    val photoId = completeBody.id?.toString() ?: java.util.UUID.randomUUID().toString()
+                    val localMeta = if (mime.startsWith("image/")) {
+                        com.niccher.chege_photos_app.utils.ExifMetadataExtractor.extractFromLocal(context, photo.uri, photo.file)
+                    } else null
+                    val cachedPhoto = com.niccher.chege_photos_app.models.CachedPhoto(
+                        id = photoId,
+                        filename = photo.name,
+                        path = photo.file?.absolutePath ?: photo.uri.toString(),
+                        thumbnail_path = null,
+                        size = photo.size.toString(),
+                        taken_at = localMeta?.capturedDateTime?.replaceFirst(':', '-')?.replaceFirst(':', '-')
+                            ?: java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date()),
+                        width = localMeta?.width,
+                        height = localMeta?.height,
+                        latitude = localMeta?.latitude?.toString(),
+                        longitude = localMeta?.longitude?.toString(),
+                        exif_data = localMeta?.let { com.niccher.chege_photos_app.utils.ExifMetadataExtractor.toExifJson(it) },
+                        mime_type = mime,
+                        is_favorite = 0,
+                        album_id = albumId?.toIntOrNull(),
+                        created_at = null,
+                        updated_at = null,
+                        sha256 = sha256
+                    )
+                    photoDao.insertPhotos(listOf(cachedPhoto))
+                } catch (e: Exception) {
+                    Log.w(tag, "Failed to cache chunked photo locally: ${e.message}")
+                }
+            }
+
+            localSyncDao.upsertUploaded(photo.uri.toString(), sha256, photo.size)
+            com.niccher.chege_photos_app.utils.UploadControlManager.recordUploadedItem(photo)
+            photosRefreshTrigger.tryEmit(Unit)
+            Log.i(tag, "Chunked upload SUCCESS: ${photo.name} ($totalParts parts, id=${completeBody.id})")
+            return PhotoSyncResult.Success
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            if (uploadId != null) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    try {
+                        service.abortChunkedUpload(uploadId)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            throw ce
+        } catch (e: Exception) {
+            if (uploadId != null) {
+                try {
+                    service.abortChunkedUpload(uploadId)
+                } catch (_: Exception) {
+                }
+            }
+            lastServerCheckFailureTime = System.currentTimeMillis()
+            Log.e(tag, "Chunked upload EXCEPTION for ${photo.name}: ${e.localizedMessage}", e)
+            return PhotoSyncResult.Error("${e::class.java.simpleName}: ${e.localizedMessage ?: "Unknown exception"}")
         }
     }
 

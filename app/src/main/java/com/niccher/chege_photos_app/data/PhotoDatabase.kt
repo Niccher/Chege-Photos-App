@@ -51,6 +51,12 @@ interface LocalSyncDao {
     @Query("SELECT * FROM local_sync_records")
     suspend fun getAllRecords(): List<LocalSyncRecord>
 
+    @Query("SELECT mediaUri FROM local_sync_records WHERE isUploaded = 1")
+    fun observeUploadedUris(): Flow<List<String>>
+
+    @Query("SELECT * FROM local_sync_records WHERE isUploaded = 1 ORDER BY dateModified DESC")
+    fun observeUploadedRecords(): Flow<List<LocalSyncRecord>>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertRecords(records: List<LocalSyncRecord>)
 
@@ -59,6 +65,20 @@ interface LocalSyncDao {
 
     @Query("UPDATE local_sync_records SET isUploaded = 1, sha256 = :sha256 WHERE mediaUri = :uri")
     suspend fun markAsUploaded(uri: String, sha256: String?)
+
+    @Transaction
+    suspend fun upsertUploaded(uri: String, sha256: String?, size: Long = 0L, timestampMs: Long = System.currentTimeMillis()) {
+        val existing = getRecordByUri(uri)
+        insertRecord(
+            LocalSyncRecord(
+                mediaUri = uri,
+                sha256 = sha256 ?: existing?.sha256,
+                isUploaded = true,
+                size = if (size > 0L) size else (existing?.size ?: 0L),
+                dateModified = timestampMs
+            )
+        )
+    }
 
     @Query("SELECT * FROM local_sync_records WHERE mediaUri = :uri LIMIT 1")
     suspend fun getRecordByUri(uri: String): LocalSyncRecord?
