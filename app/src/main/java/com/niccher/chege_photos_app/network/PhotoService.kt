@@ -2,6 +2,7 @@ package com.niccher.chege_photos_app.network
 
 import com.niccher.chege_photos_app.models.AuthResponse
 import com.niccher.chege_photos_app.models.PhotoListResponse
+import com.niccher.chege_photos_app.models.UploadResponse
 import okhttp3.MultipartBody
 import okhttp3.RequestBody
 import okhttp3.ResponseBody
@@ -13,24 +14,8 @@ interface PhotoService {
     @GET("api/v1/config")
     suspend fun getServerConfig(): Response<com.niccher.chege_photos_app.models.ServerConfigResponse>
 
-    @GET("api/v1/test")
+    @GET("api/v1/health")
     suspend fun ping(): Response<ResponseBody>
-
-    @POST("api/v1/login")
-    @FormUrlEncoded
-    suspend fun login(
-        @Field("email") email: String,
-        @Field("password") password: String,
-        @Field("device_name") deviceName: String = "Android Device",
-        @Field("device_id") deviceId: String = "",
-        @Field("device_fingerprint") deviceFingerprint: String = "",
-        @Field("device_uuid") deviceUuid: String = "",
-        @Field("os_version") osVersion: String = "",
-        @Field("screen_metrics") screenMetrics: String = "",
-        @Field("locale") locale: String = "",
-        @Field("timezone") timezone: String = "",
-        @Field("kernel_version") kernelVersion: String = ""
-    ): Response<AuthResponse>
 
     @POST("api/v1/auth-with-token")
     @FormUrlEncoded
@@ -39,6 +24,7 @@ interface PhotoService {
         @Field("device_id") deviceId: String,
         @Field("device_fingerprint") deviceFingerprint: String,
         @Field("device_name") deviceName: String = "Android Device",
+        @Field("device_brand") deviceBrand: String = "",
         @Field("device_uuid") deviceUuid: String,
         @Field("os_version") osVersion: String,
         @Field("screen_metrics") screenMetrics: String,
@@ -46,6 +32,9 @@ interface PhotoService {
         @Field("timezone") timezone: String,
         @Field("kernel_version") kernelVersion: String
     ): Response<AuthResponse>
+
+    @POST("api/v1/logout")
+    suspend fun logout(): Response<AuthResponse>
 
     @GET("api/v1/photos")
     suspend fun getRemotePhotos(
@@ -88,6 +77,40 @@ interface PhotoService {
         @Part deviceFingerprint: MultipartBody.Part? = null,
         @Part albumId: MultipartBody.Part? = null
     ): Response<UploadResponse>
+
+    @FormUrlEncoded
+    @POST("api/v1/uploads/init")
+    suspend fun initChunkedUpload(
+        @Field("filename") filename: String,
+        @Field("size") size: Long,
+        @Field("mime_type") mimeType: String,
+        @Field("sha256") sha256: String? = null,
+        @Field("chunk_size") chunkSize: Long? = null,
+        @Field("device_id") deviceId: String? = null,
+        @Field("album_id") albumId: String? = null
+    ): Response<com.niccher.chege_photos_app.models.ChunkedInitResponse>
+
+    @PUT("api/v1/uploads/{uploadId}/part/{partNumber}")
+    suspend fun uploadChunkPart(
+        @Path("uploadId") uploadId: String,
+        @Path("partNumber") partNumber: Int,
+        @Body partBody: RequestBody
+    ): Response<com.niccher.chege_photos_app.models.ChunkedPartResponse>
+
+    @GET("api/v1/uploads/{uploadId}/status")
+    suspend fun getChunkedUploadStatus(
+        @Path("uploadId") uploadId: String
+    ): Response<com.niccher.chege_photos_app.models.ChunkedStatusResponse>
+
+    @POST("api/v1/uploads/{uploadId}/complete")
+    suspend fun completeChunkedUpload(
+        @Path("uploadId") uploadId: String
+    ): Response<UploadResponse>
+
+    @DELETE("api/v1/uploads/{uploadId}")
+    suspend fun abortChunkedUpload(
+        @Path("uploadId") uploadId: String
+    ): Response<AuthResponse>
 
     @POST("api/v1/photos/delete/{id}")
     suspend fun deletePhoto(@Path("id") id: String): Response<AuthResponse>

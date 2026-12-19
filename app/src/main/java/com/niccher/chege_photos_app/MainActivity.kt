@@ -67,7 +67,20 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.Color
 import com.niccher.chege_photos_app.models.Album as PhotoAlbum
 import com.niccher.chege_photos_app.models.PhotoListResponse
+import android.content.pm.PackageManager
+import android.provider.Settings
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.draw.rotate
+import com.niccher.chege_photos_app.utils.ExifMetadataExtractor
+import com.niccher.chege_photos_app.utils.MediaLocationUtils
+import com.niccher.chege_photos_app.utils.UploadActionReceiver
 import com.niccher.chege_photos_app.utils.SessionManager
+import com.niccher.chege_photos_app.utils.UploadControlManager
 import com.niccher.chege_photos_app.utils.DeviceFingerprint
 import com.niccher.chege_photos_app.models.AuthResponse
 import com.niccher.chege_photos_app.models.Photo
@@ -128,6 +141,7 @@ class MainActivity : FragmentActivity() {
         createNotificationChannel()
         
         val sessionManager = SessionManager(this)
+        UploadControlManager.syncState(this)
         selectedTheme.value = com.niccher.chege_photos_app.ui.theme.AppTheme.valueOf(sessionManager.getTheme())
 
         scheduleBackgroundSync()
@@ -142,72 +156,18 @@ class MainActivity : FragmentActivity() {
     }
 
     fun scheduleBackgroundSync() {
-        val sessionManager = SessionManager(this)
-        val workManager = androidx.work.WorkManager.getInstance(applicationContext)
-
-        if (!sessionManager.isBackupAutoEnabled()) {
-            workManager.cancelUniqueWork("ChegePhotosSyncWork")
-            Log.d("MainActivity", "Background auto-backup is disabled. Cancelled pending work.")
-            return
-        }
-
-        val netType = if (sessionManager.isBackupOnlyWifi()) {
-            androidx.work.NetworkType.UNMETERED
-        } else {
-            androidx.work.NetworkType.CONNECTED
-        }
-
-        val constraints = androidx.work.Constraints.Builder()
-            .setRequiredNetworkType(netType)
-            .setRequiresCharging(sessionManager.isBackupOnlyCharging())
-            .setRequiresBatteryNotLow(true)
-            .build()
-
-        val syncWorkRequest = androidx.work.PeriodicWorkRequestBuilder<com.niccher.chege_photos_app.utils.SyncWorker>(
-            15, java.util.concurrent.TimeUnit.MINUTES,
-            5, java.util.concurrent.TimeUnit.MINUTES
-        )
-            .setConstraints(constraints)
-            .build()
-
-        workManager.enqueueUniquePeriodicWork(
-            "ChegePhotosSyncWork",
-            androidx.work.ExistingPeriodicWorkPolicy.REPLACE, // Update constraints if they changed
-            syncWorkRequest
-        )
-        Log.d("MainActivity", "Scheduled background auto-backup (15m interval) with current constraints.")
+        UploadControlManager.scheduleBackgroundSync(this)
     }
 
     fun triggerImmediateBackup() {
-        val sessionManager = SessionManager(this)
-        val workManager = androidx.work.WorkManager.getInstance(applicationContext)
-
-        val netType = if (sessionManager.isBackupOnlyWifi()) {
-            androidx.work.NetworkType.UNMETERED
-        } else {
-            androidx.work.NetworkType.CONNECTED
-        }
-
-        val constraints = androidx.work.Constraints.Builder()
-            .setRequiredNetworkType(netType)
-            .build()
-
-        val oneTimeSync = androidx.work.OneTimeWorkRequestBuilder<com.niccher.chege_photos_app.utils.SyncWorker>()
-            .setConstraints(constraints)
-            .build()
-
-        workManager.enqueueUniqueWork(
-            "ChegePhotosImmediateSync",
-            androidx.work.ExistingWorkPolicy.REPLACE,
-            oneTimeSync
-        )
-        Log.d("MainActivity", "Enqueued immediate camera backup work.")
+        UploadControlManager.triggerImmediateBackup(this)
     }
 
     override fun onResume() {
         super.onResume()
+        UploadControlManager.syncState(this)
         val sessionManager = SessionManager(this)
-        if (sessionManager.isLoggedIn() && sessionManager.isBackupAutoEnabled()) {
+        if (sessionManager.isLoggedIn() && sessionManager.isBackupAutoEnabled() && !sessionManager.isUploadsPaused()) {
             triggerImmediateBackup()
         }
     }
@@ -272,7 +232,7 @@ class MainActivity : FragmentActivity() {
                 val imported = mutableListOf<java.io.File>()
                 uris.forEach { uri ->
                     try {
-                        contentResolver.openInputStream(uri)?.use { inputStream ->
+                        com.niccher.chege_photos_app.utils.MediaLocationUtils.openOriginalInputStream(this@MainActivity, uri)?.use { inputStream ->
                             val tempFile = java.io.File(sharedDir, "shared_${System.currentTimeMillis()}_" + (uri.lastPathSegment?.replace("/", "_") ?: "img") + ".jpg")
                             tempFile.outputStream().use { out ->
                                 inputStream.copyTo(out)
@@ -356,9 +316,6 @@ fun MainScreen(
     var currentScreen by remember { mutableStateOf<Any>(Screen.Sync) }
     var showThemeDialog by remember { mutableStateOf(false) }
 
-    var email by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-
     var isUnlocked by remember { mutableStateOf(!sessionManager.isBiometricEnabled() || !isLoggedIn) }
 
     if (!isUnlocked && isLoggedIn) {
@@ -390,21 +347,38 @@ fun MainScreen(
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { _ -> }
+    ) { results ->
+        val mediaGranted = results[Manifest.permission.READ_MEDIA_IMAGES] == true ||
+            results[Manifest.permission.READ_MEDIA_VIDEO] == true ||
+            results[Manifest.permission.READ_EXTERNAL_STORAGE] == true ||
+            results[Manifest.permission.ACCESS_MEDIA_LOCATION] == true
+        if (mediaGranted) {
+            repository.photosRefreshTrigger.tryEmit(Unit)
+        }
+    }
 
     LaunchedEffect(Unit) {
         ApiClient.updateBaseUrl(serverUrl, context)
         DeviceFingerprint.init(context)
-        val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val requiredPermissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             arrayOf(
-                Manifest.permission.READ_MEDIA_IMAGES, 
+                Manifest.permission.READ_MEDIA_IMAGES,
                 Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.ACCESS_MEDIA_LOCATION,
                 Manifest.permission.POST_NOTIFICATIONS
             )
         } else {
-            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+            arrayOf(
+                Manifest.permission.READ_EXTERNAL_STORAGE,
+                Manifest.permission.ACCESS_MEDIA_LOCATION
+            )
         }
-        permissionLauncher.launch(permissions)
+        val missingPermissions = requiredPermissions.filter { perm ->
+            ContextCompat.checkSelfPermission(context, perm) != PackageManager.PERMISSION_GRANTED
+        }.toTypedArray()
+        if (missingPermissions.isNotEmpty()) {
+            permissionLauncher.launch(missingPermissions)
+        }
     }
 
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
@@ -492,10 +466,19 @@ fun MainScreen(
                 TextButton(onClick = {
                     showLogoutDialog = false
                     scope.launch {
+                        // Notify backend so this device's Bearer token is revoked and marked "Logged out via Android"
+                        try {
+                            withContext(Dispatchers.IO) {
+                                ApiClient.getPhotoService(context).logout()
+                            }
+                        } catch (_: Exception) {
+                            // Still sign out locally if offline or server unreachable
+                        }
+                        UploadControlManager.clearAllOnLogout(context)
                         repository.clearLocalData()
+                        sessionManager.clearSession()
+                        isLoggedIn = false
                     }
-                    sessionManager.clearSession()
-                    isLoggedIn = false
                 }) {
                     Text("Logout", color = MaterialTheme.colorScheme.error)
                 }
@@ -622,8 +605,103 @@ fun MainScreen(
             }
         }
     ) {
+        val globalWorkManager = remember { androidx.work.WorkManager.getInstance(context.applicationContext) }
+        val globalManualWork by remember {
+            globalWorkManager.getWorkInfosForUniqueWorkFlow(UploadControlManager.WORK_MANUAL_UPLOAD)
+        }.collectAsState(initial = emptyList())
+        val globalImmediateWork by remember {
+            globalWorkManager.getWorkInfosForUniqueWorkFlow(UploadControlManager.WORK_IMMEDIATE_SYNC)
+        }.collectAsState(initial = emptyList())
+        val globalPeriodicWork by remember {
+            globalWorkManager.getWorkInfosForUniqueWorkFlow(UploadControlManager.WORK_PERIODIC_SYNC)
+        }.collectAsState(initial = emptyList())
+        val isUploadsPaused by UploadControlManager.isPausedFlow.collectAsState()
+        val pausedQueueCount by UploadControlManager.pausedQueueCountFlow.collectAsState()
+        val activeUploadItem by UploadControlManager.activeUploadFlow.collectAsState()
+        val pendingUploadQueue by UploadControlManager.pendingQueueFlow.collectAsState()
+        val recentUploads by UploadControlManager.recentUploadsFlow.collectAsState()
+        var showUploadQueueSheet by remember { mutableStateOf(false) }
+
+        val activeUploadWork = remember(globalManualWork, globalImmediateWork, globalPeriodicWork) {
+            listOfNotNull(
+                globalManualWork.firstOrNull { it.state == androidx.work.WorkInfo.State.RUNNING },
+                globalImmediateWork.firstOrNull { it.state == androidx.work.WorkInfo.State.RUNNING },
+                globalPeriodicWork.firstOrNull { it.state == androidx.work.WorkInfo.State.RUNNING }
+            ).firstOrNull()
+        }
+        val isAnyUploadRunning = (activeUploadWork != null || activeUploadItem != null) && !isUploadsPaused
+        val liveOverallProgress = activeUploadItem?.overallProgress
+            ?: activeUploadWork?.progress?.getFloat("progress", 0f)
+            ?: 0f
+
+        if (showUploadQueueSheet && isLoggedIn) {
+            UploadQueueBottomSheet(
+                repository = repository,
+                isUploading = isAnyUploadRunning,
+                isPaused = isUploadsPaused,
+                activeItem = activeUploadItem,
+                overallProgress = liveOverallProgress,
+                pendingQueue = pendingUploadQueue,
+                recentUploads = recentUploads,
+                pausedQueueCount = pausedQueueCount,
+                hasManualWork = globalManualWork.any { it.state == androidx.work.WorkInfo.State.RUNNING } || pausedQueueCount > 0,
+                onDismiss = { showUploadQueueSheet = false }
+            )
+        }
+
         Scaffold(
             modifier = Modifier.fillMaxSize(),
+            floatingActionButton = {
+                if (isLoggedIn && (isAnyUploadRunning || isUploadsPaused || pendingUploadQueue.isNotEmpty())) {
+                    val infiniteTransition = rememberInfiniteTransition(label = "uploadFabSpin")
+                    val spinDegrees by infiniteTransition.animateFloat(
+                        initialValue = 0f,
+                        targetValue = 360f,
+                        animationSpec = infiniteRepeatable(
+                            animation = tween(durationMillis = 1400, easing = LinearEasing),
+                            repeatMode = RepeatMode.Restart
+                        ),
+                        label = "uploadFabAngle"
+                    )
+                    FloatingActionButton(
+                        onClick = { showUploadQueueSheet = true },
+                        containerColor = if (isUploadsPaused) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.primaryContainer
+                        },
+                        contentColor = if (isUploadsPaused) {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            if (isAnyUploadRunning) {
+                                CircularProgressIndicator(
+                                    progress = { liveOverallProgress.coerceIn(0.05f, 1f) },
+                                    modifier = Modifier.size(44.dp),
+                                    strokeWidth = 3.dp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Icon(
+                                    imageVector = Icons.Default.Sync,
+                                    contentDescription = "Upload Queue (${(liveOverallProgress * 100).toInt()}%)",
+                                    modifier = Modifier
+                                        .size(24.dp)
+                                        .rotate(spinDegrees)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.PauseCircle,
+                                    contentDescription = "Uploads Paused — Open Queue",
+                                    modifier = Modifier.size(26.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            },
             topBar = {
                 if (isLoggedIn) {
                     CenterAlignedTopAppBar(
@@ -646,6 +724,13 @@ fun MainScreen(
                             }
                         },
                         actions = {
+                            IconButton(onClick = { showUploadQueueSheet = true }) {
+                                Icon(
+                                    imageVector = if (isUploadsPaused) Icons.Default.PlayCircle else Icons.Default.PauseCircle,
+                                    contentDescription = if (isUploadsPaused) "Uploads Paused — View Queue" else "Upload Status — View Queue",
+                                    tint = if (isUploadsPaused) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary
+                                )
+                            }
                             IconButton(onClick = { showLogoutDialog = true }) {
                                 Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = "Logout", tint = MaterialTheme.colorScheme.error)
                             }
@@ -728,10 +813,6 @@ fun MainScreen(
                             sharedPrefs.edit().putString("server_url", normalized).apply()
                             ApiClient.updateBaseUrl(normalized, context)
                         },
-                        email = email,
-                        onEmailChange = { email = it },
-                        password = password,
-                        onPasswordChange = { password = it },
                         onLogin = {
                             isLoggedIn = true
                         },
@@ -826,12 +907,7 @@ fun RemotePhotoListScreen(
                 }
             } else {
                 try {
-                    val resp = ApiClient.getPhotoService(context).getRemotePhotos(sort = currentSort)
-                    if (resp.isSuccessful) {
-                        remotePhotos = resp.body()?.photos ?: emptyList()
-                    } else {
-                        repository.getRemotePhotos(sort = currentSort)
-                    }
+                    repository.getRemotePhotos(sort = currentSort)
                 } catch (e: Exception) {
                     Log.e("MainActivity", "Failed to refresh remote photos: ${e.message}")
                 }
@@ -842,12 +918,9 @@ fun RemotePhotoListScreen(
 
     LaunchedEffect(currentSort) {
         if (fetchPhotos == null) {
-            isLoading = true
+            if (photos.isEmpty()) isLoading = true
             try {
-                val resp = ApiClient.getPhotoService(context).getRemotePhotos(sort = currentSort)
-                if (resp.isSuccessful) {
-                    remotePhotos = resp.body()?.photos ?: emptyList()
-                }
+                repository.getRemotePhotos(sort = currentSort)
             } catch (e: Exception) {
                 Log.e("MainActivity", "Failed to sort remote photos: ${e.message}")
             }
@@ -1768,55 +1841,42 @@ fun RemotePhotoListScreen(
     }
 }
 
-enum class LoginMethod(val label: String, val icon: androidx.compose.ui.graphics.vector.ImageVector) {
-    QR_SCAN("Scan QR", Icons.Default.QrCodeScanner),
-    TOKEN("Token", Icons.Default.Key),
-    EMAIL("Email", Icons.Default.Email)
-}
-
 @Composable
 fun LoginScreen(
     serverUrl: String,
     onUrlChange: (String) -> Unit,
-    email: String,
-    onEmailChange: (String) -> Unit,
-    password: String,
-    onPasswordChange: (String) -> Unit,
     onLogin: () -> Unit,
     context: Context = androidx.compose.ui.platform.LocalContext.current
 ) {
     val sessionManager = remember { SessionManager(context) }
     val scope = rememberCoroutineScope()
 
-    var selectedMethod by remember { mutableStateOf(LoginMethod.QR_SCAN) }
-    var tokenInput by remember { mutableStateOf("") }
-    var isTokenLoading by remember { mutableStateOf(false) }
-
-    var isLoading by remember { mutableStateOf(false) }
-    var passwordVisible by remember { mutableStateOf(false) }
-    var showAdvanced by remember { mutableStateOf(false) }
+    var isPairing by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    val authenticateWithToken: (String, String?) -> Unit = { rawToken, newUrl ->
+    val authenticateWithQr: (String, String?) -> Unit = { rawToken, newUrl ->
         scope.launch {
-            isTokenLoading = true
+            isPairing = true
             errorMessage = null
+            val targetUrl = newUrl?.let { ApiClient.normalizeUrl(it) } ?: serverUrl
             try {
                 if (newUrl != null) {
-                    val normalized = ApiClient.normalizeUrl(newUrl)
-                    onUrlChange(normalized)
-                    ApiClient.updateBaseUrl(normalized, context)
+                    onUrlChange(targetUrl)
+                    ApiClient.updateBaseUrl(targetUrl, context)
                     val sharedPrefs = context.getSharedPreferences("chege_photos_prefs", Context.MODE_PRIVATE)
-                    sharedPrefs.edit().putString("server_url", normalized).apply()
+                    sharedPrefs.edit().putString("server_url", targetUrl).apply()
                 }
 
                 val deviceId = DeviceFingerprint.getCompositeDeviceKey(context)
                 val fingerprint = DeviceFingerprint.getFingerprint()
+                val deviceBrand = (Build.BRAND.takeIf { it.isNotBlank() } ?: Build.MANUFACTURER).trim()
+                val deviceModel = Build.MODEL.trim().ifBlank { "Android Device" }
                 val response = ApiClient.getPhotoService(context).authWithToken(
                     token = rawToken,
                     deviceId = deviceId,
                     deviceFingerprint = fingerprint,
-                    deviceName = "${Build.MANUFACTURER} ${Build.MODEL}",
+                    deviceName = deviceModel,
+                    deviceBrand = deviceBrand,
                     deviceUuid = sessionManager.getDeviceUuid(),
                     osVersion = DeviceFingerprint.getOsVersion(),
                     screenMetrics = DeviceFingerprint.getScreenMetrics(context),
@@ -1835,15 +1895,25 @@ fun LoginScreen(
                         onLogin()
                         Toast.makeText(context, "Connected as ${authData.user?.username ?: "User"}!", Toast.LENGTH_SHORT).show()
                     } ?: run {
-                        errorMessage = "Invalid response from server"
+                        errorMessage = "Invalid response from server."
                     }
                 } else {
-                    errorMessage = "Token auth failed: Invalid or expired token"
+                    val serverMsg = try {
+                        val errBody = response.errorBody()?.string().orEmpty()
+                        org.json.JSONObject(errBody).optString("message").takeIf { it.isNotBlank() }
+                    } catch (_: Exception) {
+                        null
+                    }
+                    errorMessage = serverMsg ?: "Pairing failed: invalid, expired, or already used QR code."
                 }
-            } catch (e: Exception) {
-                errorMessage = "Cannot reach server. Check network connection."
+            } catch (_: Exception) {
+                errorMessage = if (com.niccher.chege_photos_app.utils.QrPairingParser.isLoopbackUrl(targetUrl)) {
+                    "QR code points to localhost ($targetUrl). Open the WebApp using your computer's LAN IP (e.g. http://192.168.x.x:11080) and generate a new QR code."
+                } else {
+                    "Cannot reach $targetUrl. Ensure your phone and server are on the same network."
+                }
             } finally {
-                isTokenLoading = false
+                isPairing = false
             }
         }
     }
@@ -1852,36 +1922,19 @@ fun LoginScreen(
         com.journeyapps.barcodescanner.ScanContract()
     ) { result ->
         result.contents?.let { scanned ->
-            val raw = scanned.trim()
-            var parsedUrl: String? = null
-            var parsedToken: String? = null
-
-            if (raw.startsWith("{") && raw.endsWith("}")) {
-                try {
-                    val jsonObj = org.json.JSONObject(raw)
-                    if (jsonObj.has("url")) parsedUrl = jsonObj.getString("url")
-                    if (jsonObj.has("token")) parsedToken = jsonObj.getString("token")
-                } catch (_: Exception) {}
-            }
-
-            if (parsedUrl == null) {
-                try {
-                    val uri = android.net.Uri.parse(raw)
-                    if (uri.scheme != null && uri.host != null) {
-                        parsedUrl = "${uri.scheme}://${uri.host}" + if (uri.port > 0) ":${uri.port}" else ""
-                        parsedToken = uri.getQueryParameter("token")
+            when (val parsed = com.niccher.chege_photos_app.utils.QrPairingParser.parse(scanned)) {
+                is com.niccher.chege_photos_app.utils.QrParseResult.Valid -> {
+                    val payload = parsed.payload
+                    if (com.niccher.chege_photos_app.utils.QrPairingParser.isLoopbackUrl(payload.serverUrl)) {
+                        errorMessage = "This QR code uses localhost (${payload.serverUrl}). Open the WebApp via its LAN IP or domain and generate a fresh QR code."
+                    } else {
+                        Toast.makeText(context, "Pairing with WebApp...", Toast.LENGTH_SHORT).show()
+                        authenticateWithQr(payload.token, payload.serverUrl)
                     }
-                } catch (_: Exception) {}
-            }
-
-            val finalToken = (parsedToken ?: raw).trim().uppercase().take(8)
-
-            if (finalToken.length == 8) {
-                tokenInput = finalToken
-                Toast.makeText(context, "Pairing with WebApp...", Toast.LENGTH_SHORT).show()
-                authenticateWithToken(finalToken, parsedUrl)
-            } else {
-                errorMessage = "Scanned QR code did not contain a valid 8-character token"
+                }
+                is com.niccher.chege_photos_app.utils.QrParseResult.Invalid -> {
+                    errorMessage = parsed.message
+                }
             }
         }
     }
@@ -1889,7 +1942,7 @@ fun LoginScreen(
     val launchScanner = {
         val options = com.journeyapps.barcodescanner.ScanOptions().apply {
             setDesiredBarcodeFormats(com.journeyapps.barcodescanner.ScanOptions.QR_CODE)
-            setPrompt("Scan Chege Photos Token QR Code")
+            setPrompt("Scan Chege Photos WebApp QR Code")
             setCameraId(0)
             setBeepEnabled(false)
             setBarcodeImageEnabled(false)
@@ -1970,7 +2023,7 @@ fun LoginScreen(
             ) {
                 val (indicatorColor, statusText) = when (serverStatus) {
                     true -> androidx.compose.ui.graphics.Color(0xFF4CAF50) to "Server Online"
-                    false -> androidx.compose.ui.graphics.Color(0xFFF44336) to "Server Unreachable"
+                    false -> androidx.compose.ui.graphics.Color(0xFFFFB74D) to "Ready to Pair via QR"
                     null -> androidx.compose.ui.graphics.Color.Gray to "Checking server..."
                 }
                 Box(
@@ -1996,148 +2049,22 @@ fun LoginScreen(
                 shadowElevation = 12.dp
             ) {
                 Column(
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 24.dp),
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 28.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    // Segmented Method Selector
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                                shape = RoundedCornerShape(16.dp)
-                            )
-                            .padding(4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        LoginMethod.values().forEach { method ->
-                            val isSelected = selectedMethod == method
-                            Surface(
-                                selected = isSelected,
-                                onClick = {
-                                    selectedMethod = method
-                                    errorMessage = null
-                                },
-                                shape = RoundedCornerShape(12.dp),
-                                color = if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
-                                contentColor = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.weight(1f).height(40.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxSize(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.Center
-                                ) {
-                                    Icon(method.icon, contentDescription = null, Modifier.size(16.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        text = method.label,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    Spacer(Modifier.height(20.dp))
-
-                    when (selectedMethod) {
-                        LoginMethod.QR_SCAN -> {
-                            QrPairingContent(
-                                isPairing = isTokenLoading,
-                                errorMessage = errorMessage,
-                                onScanClick = launchScanner
-                            )
-                        }
-                        LoginMethod.TOKEN -> {
-                            TokenInputContent(
-                                token = tokenInput,
-                                onTokenChange = { tokenInput = it; errorMessage = null },
-                                isLoading = isTokenLoading,
-                                errorMessage = errorMessage,
-                                onLogin = {
-                                    val trimmed = tokenInput.trim().uppercase()
-                                    if (trimmed.length != 8) {
-                                        errorMessage = "Token must be 8 characters"
-                                    } else {
-                                        authenticateWithToken(trimmed, null)
-                                    }
-                                },
-                                onScanClick = launchScanner
-                            )
-                        }
-                        LoginMethod.EMAIL -> {
-                            EmailPasswordContent(
-                                serverUrl = serverUrl,
-                                onUrlChange = onUrlChange,
-                                email = email,
-                                onEmailChange = onEmailChange,
-                                password = password,
-                                onPasswordChange = onPasswordChange,
-                                isLoading = isLoading,
-                                errorMessage = errorMessage,
-                                passwordVisible = passwordVisible,
-                                showAdvanced = showAdvanced,
-                                onToggleAdvanced = { showAdvanced = !showAdvanced },
-                                onTogglePasswordVisibility = { passwordVisible = !passwordVisible },
-                                onLogin = {
-                                    if (email.isBlank()) { errorMessage = "Email is required"; return@EmailPasswordContent }
-                                    if (password.isBlank()) { errorMessage = "Password is required"; return@EmailPasswordContent }
-                                    scope.launch {
-                                        isLoading = true
-                                        errorMessage = null
-                                        try {
-                                            val deviceId = DeviceFingerprint.getCompositeDeviceKey(context)
-                                            val fingerprint = DeviceFingerprint.getFingerprint()
-                                            val response = ApiClient.getPhotoService(context).login(
-                                                email = email,
-                                                password = password,
-                                                deviceName = "${Build.MANUFACTURER} ${Build.MODEL}",
-                                                deviceId = deviceId,
-                                                deviceFingerprint = fingerprint,
-                                                deviceUuid = sessionManager.getDeviceUuid(),
-                                                osVersion = DeviceFingerprint.getOsVersion(),
-                                                screenMetrics = DeviceFingerprint.getScreenMetrics(context),
-                                                locale = DeviceFingerprint.getLocale(),
-                                                timezone = DeviceFingerprint.getTimezone(),
-                                                kernelVersion = DeviceFingerprint.getKernelVersion()
-                                            )
-                                            if (response.isSuccessful) {
-                                                val authData = response.body()
-                                                authData?.access_token?.let {
-                                                    sessionManager.saveAuthToken(it)
-                                                    authData.user?.let { user ->
-                                                        sessionManager.saveUserProfile(user.id, user.email, user.username, user.created_at, user.last_upload)
-                                                        sessionManager.updateLastLogin()
-                                                    }
-                                                    onLogin()
-                                                    Toast.makeText(context, "Welcome back!", Toast.LENGTH_SHORT).show()
-                                                } ?: run {
-                                                    errorMessage = "Invalid response from server"
-                                                }
-                                            } else {
-                                                errorMessage = "Login failed: ${response.message()}"
-                                            }
-                                        } catch (e: Exception) {
-                                            errorMessage = "Cannot reach server. Check your URL."
-                                        } finally {
-                                            isLoading = false
-                                        }
-                                    }
-                                },
-                                onSwitchToQr = { selectedMethod = LoginMethod.QR_SCAN }
-                            )
-                        }
-                    }
+                    QrPairingContent(
+                        isPairing = isPairing,
+                        errorMessage = errorMessage,
+                        onScanClick = launchScanner
+                    )
                 }
             }
 
             Spacer(modifier = Modifier.height(32.dp))
             Text(
-                text = "Connect to your self-hosted server",
+                text = "Sign in or register on the WebApp, then scan your QR code to link this device",
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f),
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                 modifier = Modifier.padding(horizontal = 32.dp)
             )
@@ -2172,14 +2099,14 @@ private fun QrPairingContent(
 
         Spacer(Modifier.height(14.dp))
         Text(
-            "1-Tap QR Pairing",
+            "Pair with QR Code",
             style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.onSurface
         )
         Spacer(Modifier.height(4.dp))
         Text(
-            "Instant onboarding: Configures Server URL & Account simultaneously",
+            "One scan automatically configures your Server URL and signs in your account.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
@@ -2196,7 +2123,7 @@ private fun QrPairingContent(
         ) {
             Column(modifier = Modifier.padding(14.dp)) {
                 Text(
-                    "How to pair with your WebApp:",
+                    "How to sign in:",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary
@@ -2205,19 +2132,19 @@ private fun QrPairingContent(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("1.", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                     Spacer(Modifier.width(6.dp))
-                    Text("Open Chege Photos WebApp in browser", style = MaterialTheme.typography.bodySmall)
+                    Text("Sign in or register on Chege Photos WebApp", style = MaterialTheme.typography.bodySmall)
                 }
                 Spacer(Modifier.height(4.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("2.", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                     Spacer(Modifier.width(6.dp))
-                    Text("Go to Settings → Access Tokens", style = MaterialTheme.typography.bodySmall)
+                    Text("Open Settings → Access Tokens", style = MaterialTheme.typography.bodySmall)
                 }
                 Spacer(Modifier.height(4.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("3.", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                     Spacer(Modifier.width(6.dp))
-                    Text("Click Generate Token & scan QR code below", style = MaterialTheme.typography.bodySmall)
+                    Text("Tap Generate Token and scan the QR code below", style = MaterialTheme.typography.bodySmall)
                 }
             }
         }
@@ -2243,240 +2170,9 @@ private fun QrPairingContent(
                 shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
             ) {
-                Icon(Icons.Default.CameraAlt, contentDescription = null, Modifier.size(22.dp))
+                Icon(Icons.Default.QrCodeScanner, contentDescription = null, Modifier.size(22.dp))
                 Spacer(Modifier.width(10.dp))
-                Text("Scan WebApp QR Code", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            }
-        }
-    }
-}
-
-@Composable
-private fun TokenInputContent(
-    token: String,
-    onTokenChange: (String) -> Unit,
-    isLoading: Boolean,
-    errorMessage: String?,
-    onLogin: () -> Unit,
-    onScanClick: () -> Unit
-) {
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Text(
-            "Manual Token Login",
-            style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSurface
-        )
-        Spacer(Modifier.height(4.dp))
-        Text(
-            "Enter the 8-character token from your WebApp settings",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-        )
-        Spacer(Modifier.height(20.dp))
-
-        OutlinedTextField(
-            value = token,
-            onValueChange = { onTokenChange(it.take(8).uppercase()) },
-            label = { Text("Access Token") },
-            leadingIcon = { Icon(Icons.Default.Key, null, tint = MaterialTheme.colorScheme.primary) },
-            trailingIcon = {
-                IconButton(onClick = onScanClick) {
-                    Icon(Icons.Default.QrCodeScanner, contentDescription = "Scan QR", tint = MaterialTheme.colorScheme.primary)
-                }
-            },
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            singleLine = true,
-            placeholder = { Text("e.g. A1B2C3D4") },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Done)
-        )
-
-        ErrorBanner(errorMessage)
-
-        Spacer(Modifier.height(20.dp))
-
-        Button(
-            onClick = onLogin,
-            modifier = Modifier.fillMaxWidth().height(52.dp),
-            shape = RoundedCornerShape(16.dp),
-            enabled = !isLoading
-        ) {
-            if (isLoading) {
-                CircularProgressIndicator(Modifier.size(20.dp), color = MaterialTheme.colorScheme.onPrimary, strokeWidth = 2.dp)
-                Spacer(Modifier.width(8.dp)); Text("Authenticating…")
-            } else {
-                Icon(Icons.Default.Key, null, Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Authenticate Token", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            }
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        OutlinedButton(
-            onClick = onScanClick,
-            modifier = Modifier.fillMaxWidth().height(48.dp),
-            shape = RoundedCornerShape(16.dp)
-        ) {
-            Icon(Icons.Default.QrCodeScanner, null, Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text("Or Scan QR Code Directly")
-        }
-    }
-}
-
-@Composable
-private fun EmailPasswordContent(
-    serverUrl: String,
-    onUrlChange: (String) -> Unit,
-    email: String,
-    onEmailChange: (String) -> Unit,
-    password: String,
-    onPasswordChange: (String) -> Unit,
-    isLoading: Boolean,
-    errorMessage: String?,
-    passwordVisible: Boolean,
-    showAdvanced: Boolean,
-    onToggleAdvanced: () -> Unit,
-    onTogglePasswordVisibility: () -> Unit,
-    onLogin: () -> Unit,
-    onSwitchToQr: () -> Unit
-) {
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Text(
-            "Account Sign In",
-            style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSurface
-        )
-        Spacer(Modifier.height(4.dp))
-        Text(
-            "Enter your email and password to sign in",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-        )
-        Spacer(Modifier.height(20.dp))
-
-        ServerSettingsSection(serverUrl, onUrlChange, showAdvanced, onToggleAdvanced)
-        Spacer(Modifier.height(12.dp))
-
-        OutlinedTextField(
-            value = email,
-            onValueChange = onEmailChange,
-            label = { Text("Email") },
-            leadingIcon = { Icon(Icons.Default.Email, null, tint = MaterialTheme.colorScheme.primary) },
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next)
-        )
-        Spacer(Modifier.height(12.dp))
-
-        OutlinedTextField(
-            value = password,
-            onValueChange = onPasswordChange,
-            label = { Text("Password") },
-            leadingIcon = { Icon(Icons.Default.Lock, null, tint = MaterialTheme.colorScheme.primary) },
-            trailingIcon = {
-                IconButton(onClick = onTogglePasswordVisibility) {
-                    Icon(if (passwordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility, null)
-                }
-            },
-            visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done)
-        )
-
-        ErrorBanner(errorMessage)
-
-        Spacer(Modifier.height(20.dp))
-
-        Button(
-            onClick = onLogin,
-            modifier = Modifier.fillMaxWidth().height(52.dp),
-            shape = RoundedCornerShape(16.dp),
-            enabled = !isLoading
-        ) {
-            if (isLoading) {
-                CircularProgressIndicator(Modifier.size(20.dp), color = MaterialTheme.colorScheme.onPrimary, strokeWidth = 2.dp)
-                Spacer(Modifier.width(8.dp)); Text("Signing in…")
-            } else {
-                Icon(Icons.AutoMirrored.Filled.Login, null, Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Sign In", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            }
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        TextButton(onClick = onSwitchToQr) {
-            Icon(Icons.Default.QrCodeScanner, null, Modifier.size(16.dp))
-            Spacer(Modifier.width(6.dp))
-            Text("Quick Pair with QR Code instead")
-        }
-    }
-}
-
-@Composable
-private fun ServerSettingsSection(
-    serverUrl: String,
-    onUrlChange: (String) -> Unit,
-    showAdvanced: Boolean,
-    onToggle: () -> Unit
-) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-    ) {
-        Column {
-            Row(
-                modifier = Modifier.fillMaxWidth()
-                    .clickable(onClick = onToggle)
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Settings, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Server Settings", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
-                }
-                Icon(if (showAdvanced) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null,
-                    tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
-            }
-            if (showAdvanced) {
-                HorizontalDivider(Modifier.padding(horizontal = 16.dp))
-                OutlinedTextField(
-                    value = serverUrl, onValueChange = onUrlChange,
-                    label = { Text("Server URL") },
-                    leadingIcon = { Icon(Icons.Default.Cloud, null, tint = MaterialTheme.colorScheme.primary) },
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-                    shape = RoundedCornerShape(12.dp), singleLine = true,
-                    placeholder = { Text("e.g. 10.0.2.2:11080 or https://chegephotos.local:11443") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next)
-                )
-                LazyRow(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(ApiClient.LOCAL_DEV_PRESETS) { preset ->
-                        SuggestionChip(
-                            onClick = { onUrlChange(preset.url) },
-                            label = { Text(preset.label, style = MaterialTheme.typography.labelSmall) }
-                        )
-                    }
-                }
-                Spacer(Modifier.height(4.dp))
+                Text("Scan QR Code to Sign In", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -2510,28 +2206,51 @@ private fun ErrorBanner(errorMessage: String?) {
 fun SyncScreen(repository: PhotoRepository) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val sessionManager = remember { SessionManager(context) }
-    var photos by remember { mutableStateOf(listOf<com.niccher.chege_photos_app.repository.LocalPhoto>()) }
+    var rawLocalPhotos by remember { mutableStateOf(listOf<com.niccher.chege_photos_app.repository.LocalPhoto>()) }
+    val uploadedUris by remember(repository) { repository.observeUploadedUris() }.collectAsState(initial = emptySet())
+    val activeUploadItem by UploadControlManager.activeUploadFlow.collectAsState()
+    val photos = remember(rawLocalPhotos, uploadedUris) {
+        if (uploadedUris.isEmpty()) rawLocalPhotos
+        else rawLocalPhotos.map { item ->
+            if (!item.isUploaded && item.uri.toString() in uploadedUris) item.copy(isUploaded = true) else item
+        }
+    }
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
-        photos = repository.getLocalPhotos()
+        rawLocalPhotos = repository.getLocalPhotos()
         repository.photosRefreshTrigger.collect {
-            photos = repository.getLocalPhotos()
+            rawLocalPhotos = repository.getLocalPhotos()
         }
     }
 
     // WorkManager Integration
     val workManager = remember { androidx.work.WorkManager.getInstance(context.applicationContext) }
     val workInfosState = remember {
-        workManager.getWorkInfosForUniqueWorkFlow("ChegePhotosManualUpload")
+        workManager.getWorkInfosForUniqueWorkFlow(UploadControlManager.WORK_MANUAL_UPLOAD)
+    }.collectAsState(initial = emptyList())
+    val immediateWorkState = remember {
+        workManager.getWorkInfosForUniqueWorkFlow(UploadControlManager.WORK_IMMEDIATE_SYNC)
+    }.collectAsState(initial = emptyList())
+    val periodicWorkState = remember {
+        workManager.getWorkInfosForUniqueWorkFlow(UploadControlManager.WORK_PERIODIC_SYNC)
     }.collectAsState(initial = emptyList())
 
-    val workInfo = workInfosState.value.firstOrNull()
-    val isSyncing = workInfo != null && workInfo.state == androidx.work.WorkInfo.State.RUNNING
+    val isUploadsPaused by UploadControlManager.isPausedFlow.collectAsState()
+    val pausedQueueCount by UploadControlManager.pausedQueueCountFlow.collectAsState()
 
-    val progressData = workInfo?.progress
+    val workInfo = workInfosState.value.firstOrNull()
+    val activeAutoWorkInfo = immediateWorkState.value.firstOrNull { it.state == androidx.work.WorkInfo.State.RUNNING }
+        ?: periodicWorkState.value.firstOrNull { it.state == androidx.work.WorkInfo.State.RUNNING }
+    val isManualSyncing = workInfo != null && workInfo.state == androidx.work.WorkInfo.State.RUNNING
+    val isAutoSyncing = activeAutoWorkInfo != null
+    val isSyncing = (isManualSyncing || isAutoSyncing) && !isUploadsPaused
+
+    val activeWorkInfo = if (isManualSyncing) workInfo else activeAutoWorkInfo
+    val progressData = activeWorkInfo?.progress
     val currentFileProgress = progressData?.getFloat("progress", 0f) ?: 0f
     val processedCount = progressData?.getInt("current", 0) ?: 0
+    val activeTotalCount = progressData?.getInt("total", 0) ?: 0
     val currentlySyncingName = progressData?.getString("current_name")
 
     var selectedPhotoIndex by remember { mutableStateOf<Int?>(null) }
@@ -2543,21 +2262,27 @@ fun SyncScreen(repository: PhotoRepository) {
         if (workInfo != null) {
             if (workInfo.state == androidx.work.WorkInfo.State.SUCCEEDED) {
                 val output = workInfo.outputData
-                val succeeded = output.getInt("succeeded", 0)
-                val total = output.getInt("total", 0)
-                val failed = output.getInt("failed", (total - succeeded).coerceAtLeast(0))
-                if (failed > 0) {
-                    Toast.makeText(context, "Uploaded $succeeded of $total photos ($failed unable to upload)", Toast.LENGTH_LONG).show()
+                if (output.getBoolean("paused", false)) {
+                    // User paused uploading; keep selection clear & avoid showing "all synced" toast
                 } else {
-                    Toast.makeText(context, "Synced all $succeeded photos successfully!", Toast.LENGTH_SHORT).show()
+                    val succeeded = output.getInt("succeeded", 0)
+                    val total = output.getInt("total", 0)
+                    val failed = output.getInt("failed", (total - succeeded).coerceAtLeast(0))
+                    if (failed > 0) {
+                        Toast.makeText(context, "Uploaded $succeeded of $total photos ($failed unable to upload)", Toast.LENGTH_LONG).show()
+                    } else if (total > 0) {
+                        Toast.makeText(context, "Synced all $succeeded photos successfully!", Toast.LENGTH_SHORT).show()
+                    }
+                    selectedIndices = emptySet()
                 }
-                selectedIndices = emptySet()
             } else if (workInfo.state == androidx.work.WorkInfo.State.FAILED) {
-                val output = workInfo.outputData
-                val succeeded = output.getInt("succeeded", 0)
-                val total = output.getInt("total", 0)
-                val failed = (total - succeeded).coerceAtLeast(0)
-                Toast.makeText(context, "Sync ended: $succeeded uploaded, $failed unable to upload", Toast.LENGTH_LONG).show()
+                if (!UploadControlManager.isPausedFlow.value) {
+                    val output = workInfo.outputData
+                    val succeeded = output.getInt("succeeded", 0)
+                    val total = output.getInt("total", 0)
+                    val failed = (total - succeeded).coerceAtLeast(0)
+                    Toast.makeText(context, "Sync ended: $succeeded uploaded, $failed unable to upload", Toast.LENGTH_LONG).show()
+                }
             }
         }
     }
@@ -2594,7 +2319,7 @@ fun SyncScreen(repository: PhotoRepository) {
         onRefresh = {
             scope.launch {
                 isRefreshing = true
-                photos = repository.getLocalPhotos()
+                rawLocalPhotos = repository.getLocalPhotos()
                 isRefreshing = false
             }
         },
@@ -2613,10 +2338,11 @@ fun SyncScreen(repository: PhotoRepository) {
                     uploadBatch(targetPhotos, if (selectedIndices.isNotEmpty()) "selected" else "folder_${selectedFolder}")
                 }
             ) {
+                val totalDisplay = if (activeTotalCount > 0) activeTotalCount else targetPhotos.size.coerceAtLeast(1)
                 val label = if (selectedIndices.isNotEmpty()) {
                     "Upload Selected (${selectedIndices.size})"
                 } else if (isSyncing) {
-                    "Syncing $selectedFolder... ($processedCount/${targetPhotos.size.coerceAtLeast(1)})"
+                    "Syncing $selectedFolder... ($processedCount/$totalDisplay)"
                 } else if (freshCount == 0 && folderFilteredPhotos.isNotEmpty()) {
                     "All $selectedFolder Synced ✓"
                 } else if (selectedFolder != "All") {
@@ -2692,14 +2418,26 @@ fun SyncScreen(repository: PhotoRepository) {
                         modifier = Modifier.weight(1f)
                     )
                     Text(
-                        text = "Cancel",
-                        color = MaterialTheme.colorScheme.error,
+                        text = "Pause",
+                        color = MaterialTheme.colorScheme.primary,
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.clickable {
-                            workManager.cancelUniqueWork("ChegePhotosManualUpload")
+                            UploadControlManager.pauseUploading(context, notifyUser = true)
+                            Toast.makeText(context, "Uploading paused", Toast.LENGTH_SHORT).show()
                         }.padding(horizontal = 8.dp, vertical = 4.dp)
                     )
+                    if (isManualSyncing) {
+                        Text(
+                            text = "Cancel",
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clickable {
+                                UploadControlManager.cancelManualUpload(context)
+                            }.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
                 }
             }
         }
@@ -2806,13 +2544,13 @@ fun SyncScreen(repository: PhotoRepository) {
                             }
                         }
 
-                        // Per-item Sync Progress (only for items in the current sync target batch)
-                        val isCurrentlySyncing = currentlySyncingName == photo.name
-                        val isTargetPhoto = targetPhotos.contains(photo)
-                        if (isCurrentlySyncing || (isSyncing && isTargetPhoto && photo in targetPhotos.take(processedCount))) {
-                            val progress = if (isCurrentlySyncing) currentFileProgress else 1f
+                        // Per-item live upload progress (updates ONLY the active tile gradually)
+                        val isCurrentlySyncing = activeUploadItem?.uri == photo.uri.toString() ||
+                            (activeUploadItem == null && currentlySyncingName == photo.name)
+                        if (isCurrentlySyncing) {
+                            val progress = activeUploadItem?.fileProgress ?: currentFileProgress
                             LinearProgressIndicator(
-                                progress = { progress },
+                                progress = { progress.coerceIn(0f, 1f) },
                                 modifier = Modifier.fillMaxWidth().height(6.dp),
                                 color = if (progress < 1f) MaterialTheme.colorScheme.primary else Color(0xFF4CAF50),
                                 strokeCap = androidx.compose.ui.graphics.StrokeCap.Round
@@ -2954,6 +2692,7 @@ fun SyncScreen(repository: PhotoRepository) {
                         PhotoDetailsBottomSheet(
                             photo = tempPhoto,
                             localFile = currentPhoto.file,
+                            localUri = currentPhoto.uri,
                             onPhotoDeleted = { selectedPhotoIndex = null },
                             onDismiss = { showInfoSheet = false }
                         )
@@ -3352,12 +3091,525 @@ fun showUploadNotification(
             .setContentText("$bytesInfo$fileDetail")
             .setSubText("$percentage%")
             .setProgress(100, percentage, false)
+            .addAction(
+                android.R.drawable.ic_media_pause,
+                "Pause",
+                UploadActionReceiver.pausePendingIntent(context)
+            )
+            .addAction(
+                android.R.drawable.ic_media_next,
+                "Skip",
+                UploadActionReceiver.skipPendingIntent(context)
+            )
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "Cancel",
+                UploadActionReceiver.cancelPendingIntent(context)
+            )
     }
 
     try {
         notificationManager.notify(1001, builder.build())
     } catch (e: SecurityException) {
         android.util.Log.w("Notification", "Missing notification permission: ${e.message}")
+    }
+}
+
+fun showPausedUploadNotification(
+    context: Context,
+    uploadedCount: Int = 0,
+    totalCount: Int = 0
+) {
+    val channelId = "chege_photos_sync_v2"
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val systemNotificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        if (systemNotificationManager != null && systemNotificationManager.getNotificationChannel(channelId) == null) {
+            val channel = NotificationChannel(
+                channelId,
+                "Photo Sync",
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                description = "Live notifications for photo uploads and background sync"
+                setShowBadge(true)
+            }
+            systemNotificationManager.createNotificationChannel(channel)
+        }
+    }
+
+    val message = if (totalCount > 0) {
+        "Paused after $uploadedCount of $totalCount photos. Tap Resume to continue."
+    } else {
+        "Background and manual uploads are paused. Tap Resume to continue."
+    }
+
+    val notification = NotificationCompat.Builder(context, channelId)
+        .setSmallIcon(R.drawable.ic_sync_notification)
+        .setPriority(NotificationCompat.PRIORITY_LOW)
+        .setOngoing(false)
+        .setAutoCancel(false)
+        .setOnlyAlertOnce(true)
+        .setContentTitle("Uploading Paused")
+        .setContentText(message)
+        .setProgress(0, 0, false)
+        .addAction(
+            android.R.drawable.ic_media_play,
+            "Resume",
+            UploadActionReceiver.resumePendingIntent(context)
+        )
+        .build()
+
+    try {
+        NotificationManagerCompat.from(context).notify(1001, notification)
+    } catch (e: SecurityException) {
+        android.util.Log.w("Notification", "Missing notification permission: ${e.message}")
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun UploadQueueBottomSheet(
+    repository: PhotoRepository,
+    isUploading: Boolean,
+    isPaused: Boolean,
+    activeItem: com.niccher.chege_photos_app.utils.ActiveUploadItem?,
+    overallProgress: Float,
+    pendingQueue: List<com.niccher.chege_photos_app.repository.LocalPhoto>,
+    recentUploads: List<com.niccher.chege_photos_app.utils.UploadedItemSummary>,
+    pausedQueueCount: Int,
+    hasManualWork: Boolean,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var selectedTab by remember { mutableIntStateOf(0) }
+    val dbUploadedRecords by remember(repository) { repository.observeUploadedRecords() }
+        .collectAsState(initial = emptyList())
+    val skippedItems by UploadControlManager.skippedItemsFlow.collectAsState()
+
+    val hasMediaLocation = remember(context) { MediaLocationUtils.hasMediaLocationPermission(context) }
+    val hasNotifications = remember(context) {
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+    }
+
+    val combinedUploaded = remember(recentUploads, dbUploadedRecords) {
+        val seen = HashSet<String>()
+        val list = mutableListOf<Triple<String, String, Long>>()
+        for (item in recentUploads) {
+            if (seen.add(item.uri)) {
+                list.add(Triple(item.uri, item.name, item.size))
+            }
+        }
+        for (rec in dbUploadedRecords) {
+            if (seen.add(rec.mediaUri)) {
+                val displayName = Uri.parse(rec.mediaUri).lastPathSegment ?: rec.mediaUri
+                list.add(Triple(rec.mediaUri, displayName, rec.size))
+            }
+        }
+        list
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        dragHandle = { BottomSheetDefaults.DragHandle() },
+        containerColor = MaterialTheme.colorScheme.surface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = when {
+                            isUploading -> "Uploading Photos"
+                            isPaused -> "Uploading Paused"
+                            else -> "Upload Activity"
+                        },
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = when {
+                            activeItem != null -> "${activeItem.currentIndex} of ${activeItem.totalCount} • ${activeItem.name}"
+                            isPaused && pausedQueueCount > 0 -> "$pausedQueueCount photo(s) waiting to resume"
+                            isPaused -> "Auto-backup and background uploads paused"
+                            else -> "${combinedUploaded.size} uploaded • ${pendingQueue.size} pending"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
+                    )
+                }
+            }
+
+            if (isUploading) {
+                Spacer(Modifier.height(12.dp))
+                LinearProgressIndicator(
+                    progress = { overallProgress.coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth().height(8.dp),
+                    strokeCap = androidx.compose.ui.graphics.StrokeCap.Round
+                )
+                Text(
+                    text = "${(overallProgress * 100).toInt()}% overall",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
+
+            Spacer(Modifier.height(14.dp))
+
+            // Primary Pause / Resume, Skip Current & Optional Cancel Controls
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (isPaused) {
+                    Button(
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        onClick = {
+                            UploadControlManager.resumeUploading(context, triggerImmediateAutoSync = true)
+                            Toast.makeText(context, "Uploading resumed", Toast.LENGTH_SHORT).show()
+                        }
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Resume Uploading")
+                    }
+                } else {
+                    FilledTonalButton(
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        onClick = {
+                            UploadControlManager.pauseUploading(context, notifyUser = isUploading)
+                            Toast.makeText(context, "Uploading paused", Toast.LENGTH_SHORT).show()
+                        }
+                    ) {
+                        Icon(Icons.Default.Pause, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Pause")
+                    }
+                }
+
+                if (isUploading && activeItem != null) {
+                    OutlinedButton(
+                        shape = RoundedCornerShape(12.dp),
+                        onClick = {
+                            val skippedName = UploadControlManager.skipCurrentUpload()
+                            if (skippedName != null) {
+                                Toast.makeText(context, "Skipping $skippedName…", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    ) {
+                        Icon(Icons.Default.SkipNext, contentDescription = "Skip current", modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Skip")
+                    }
+                }
+
+                if (hasManualWork) {
+                    OutlinedButton(
+                        shape = RoundedCornerShape(12.dp),
+                        onClick = {
+                            UploadControlManager.cancelManualUpload(context)
+                            Toast.makeText(context, "Manual upload cancelled", Toast.LENGTH_SHORT).show()
+                        }
+                    ) {
+                        Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Cancel")
+                    }
+                }
+            }
+
+            if (!hasMediaLocation || !hasNotifications) {
+                Spacer(Modifier.height(12.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Warning,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            val missing = buildList {
+                                if (!hasMediaLocation) add("Media Location (GPS EXIF)")
+                                if (!hasNotifications) add("Notifications")
+                            }.joinToString(" & ")
+                            Text(
+                                text = "Missing permission: $missing",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Allow all Photos & Notifications so GPS metadata is preserved and notification controls work.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        TextButton(onClick = {
+                            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.fromParts("package", context.packageName, null)
+                            }
+                            context.startActivity(intent)
+                        }) {
+                            Text("Settings")
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+
+            // Pending / Uploaded / Skipped Segmented Tabs
+            val safeSelectedTab = if (selectedTab == 2 && skippedItems.isEmpty()) 0 else selectedTab
+            TabRow(selectedTabIndex = safeSelectedTab) {
+                Tab(
+                    selected = safeSelectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    text = { Text("Pending (${pendingQueue.size})") }
+                )
+                Tab(
+                    selected = safeSelectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    text = { Text("Uploaded (${combinedUploaded.size})") }
+                )
+                if (skippedItems.isNotEmpty()) {
+                    Tab(
+                        selected = safeSelectedTab == 2,
+                        onClick = { selectedTab = 2 },
+                        text = { Text("Skipped (${skippedItems.size})") }
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 160.dp, max = 340.dp)
+            ) {
+                if (safeSelectedTab == 0) {
+                    if (pendingQueue.isEmpty()) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Text(
+                                text = if (isPaused) "No manual queue pending. Auto-backup is paused." else "No pending uploads right now.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(pendingQueue, key = { it.uri.toString() }) { item ->
+                                val isActive = activeItem?.uri == item.uri.toString()
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (isActive) {
+                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        AsyncImage(
+                                            model = item.uri,
+                                            contentDescription = item.name,
+                                            modifier = Modifier
+                                                .size(42.dp)
+                                                .clip(RoundedCornerShape(8.dp)),
+                                            contentScale = ContentScale.Crop
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = item.name,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1
+                                            )
+                                            Text(
+                                                text = "${item.folderName} • ${formatFileSize(item.size)}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            if (isActive && activeItem != null) {
+                                                Spacer(Modifier.height(4.dp))
+                                                LinearProgressIndicator(
+                                                    progress = { activeItem.fileProgress.coerceIn(0f, 1f) },
+                                                    modifier = Modifier.fillMaxWidth().height(4.dp),
+                                                    strokeCap = androidx.compose.ui.graphics.StrokeCap.Round
+                                                )
+                                            }
+                                        }
+                                        if (isActive) {
+                                            IconButton(
+                                                onClick = {
+                                                    val skippedName = UploadControlManager.skipCurrentUpload()
+                                                    if (skippedName != null) {
+                                                        Toast.makeText(context, "Skipping $skippedName…", Toast.LENGTH_SHORT).show()
+                                                    }
+                                                }
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.SkipNext,
+                                                    contentDescription = "Skip ${item.name}",
+                                                    tint = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Default.Schedule,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (safeSelectedTab == 1) {
+                    if (combinedUploaded.isEmpty()) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "No uploaded photos recorded yet.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(combinedUploaded.take(80), key = { it.first }) { (uriStr, name, size) ->
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        AsyncImage(
+                                            model = Uri.parse(uriStr),
+                                            contentDescription = name,
+                                            modifier = Modifier
+                                                .size(42.dp)
+                                                .clip(RoundedCornerShape(8.dp)),
+                                            contentScale = ContentScale.Crop
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = name,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                maxLines = 1
+                                            )
+                                            if (size > 0L) {
+                                                Text(
+                                                    text = formatFileSize(size),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                        Icon(
+                                            imageVector = Icons.Default.CheckCircle,
+                                            contentDescription = "Uploaded",
+                                            tint = Color(0xFF4CAF50),
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if (skippedItems.isEmpty()) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "No skipped items in this batch.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(skippedItems, key = { it.uri.toString() }) { item ->
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        AsyncImage(
+                                            model = item.uri,
+                                            contentDescription = item.name,
+                                            modifier = Modifier
+                                                .size(42.dp)
+                                                .clip(RoundedCornerShape(8.dp)),
+                                            contentScale = ContentScale.Crop
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = item.name,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                maxLines = 1
+                                            )
+                                            Text(
+                                                text = "Skipped • ${formatFileSize(item.size)}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                UploadControlManager.removeSkippedItem(item.uri)
+                                                com.niccher.chege_photos_app.utils.ManualUploadWorker.enqueue(
+                                                    context = context,
+                                                    photos = listOf(item),
+                                                    bucketName = item.folderName
+                                                )
+                                                Toast.makeText(context, "Queued ${item.name}", Toast.LENGTH_SHORT).show()
+                                            }
+                                        ) {
+                                            Text("Upload")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -3376,7 +3628,8 @@ fun SharedUploadDialog(
     }.collectAsState(initial = emptyList())
 
     val workInfo = workInfosState.value.firstOrNull()
-    val isUploading = workInfo != null && workInfo.state == androidx.work.WorkInfo.State.RUNNING
+    val isUploadsPaused by UploadControlManager.isPausedFlow.collectAsState()
+    val isUploading = workInfo != null && workInfo.state == androidx.work.WorkInfo.State.RUNNING && !isUploadsPaused
 
     val progressData = workInfo?.progress
     val currentFileProgress = progressData?.getFloat("progress", 0f) ?: 0f
@@ -3399,13 +3652,17 @@ fun SharedUploadDialog(
         if (workInfo != null) {
             if (workInfo.state == androidx.work.WorkInfo.State.SUCCEEDED) {
                 val output = workInfo.outputData
-                val succeeded = output.getInt("succeeded", 0)
-                val total = output.getInt("total", 0)
-                Toast.makeText(context, "Uploaded $succeeded out of $total items", Toast.LENGTH_SHORT).show()
-                files.forEach { it.delete() }
-                files.clear()
+                if (!output.getBoolean("paused", false)) {
+                    val succeeded = output.getInt("succeeded", 0)
+                    val total = output.getInt("total", 0)
+                    Toast.makeText(context, "Uploaded $succeeded out of $total items", Toast.LENGTH_SHORT).show()
+                    files.forEach { it.delete() }
+                    files.clear()
+                }
             } else if (workInfo.state == androidx.work.WorkInfo.State.FAILED) {
-                Toast.makeText(context, "Upload failed or cancelled", Toast.LENGTH_SHORT).show()
+                if (!UploadControlManager.isPausedFlow.value) {
+                    Toast.makeText(context, "Upload failed or cancelled", Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
@@ -3501,12 +3758,22 @@ fun SharedUploadDialog(
                                     modifier = Modifier.weight(1f)
                                 )
                                 Text(
+                                    text = "Pause Uploading",
+                                    color = MaterialTheme.colorScheme.primary,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.clickable {
+                                        UploadControlManager.pauseUploading(context, notifyUser = true)
+                                        Toast.makeText(context, "Uploading paused", Toast.LENGTH_SHORT).show()
+                                    }.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                                Text(
                                     text = "Cancel",
                                     color = MaterialTheme.colorScheme.error,
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.Bold,
                                     modifier = Modifier.clickable {
-                                        workManager.cancelUniqueWork("ChegePhotosManualUpload")
+                                        UploadControlManager.cancelManualUpload(context)
                                     }.padding(horizontal = 8.dp, vertical = 4.dp)
                                 )
                             }
@@ -3651,10 +3918,17 @@ fun ProfileScreen(sessionManager: com.niccher.chege_photos_app.utils.SessionMana
                 }
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                val profileUploadsPaused by UploadControlManager.isPausedFlow.collectAsState()
+                val profilePausedCount by UploadControlManager.pausedQueueCountFlow.collectAsState()
                 Button(
                     onClick = {
-                        (context as? MainActivity)?.triggerImmediateBackup()
-                        android.widget.Toast.makeText(context, "Immediate backup enqueued in background", android.widget.Toast.LENGTH_SHORT).show()
+                        if (profileUploadsPaused) {
+                            UploadControlManager.resumeUploading(context, triggerImmediateAutoSync = true)
+                            android.widget.Toast.makeText(context, "Uploads resumed and backup enqueued", android.widget.Toast.LENGTH_SHORT).show()
+                        } else {
+                            (context as? MainActivity)?.triggerImmediateBackup()
+                            android.widget.Toast.makeText(context, "Immediate backup enqueued in background", android.widget.Toast.LENGTH_SHORT).show()
+                        }
                     },
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(10.dp)
@@ -3666,6 +3940,49 @@ fun ProfileScreen(sessionManager: com.niccher.chege_photos_app.utils.SessionMana
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(text = "Backup Now")
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                if (profileUploadsPaused) {
+                    Button(
+                        onClick = {
+                            UploadControlManager.resumeUploading(context, triggerImmediateAutoSync = true)
+                            android.widget.Toast.makeText(context, "Uploading resumed", android.widget.Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.tertiary,
+                            contentColor = MaterialTheme.colorScheme.onTertiary
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PlayArrow,
+                            contentDescription = "Resume Uploading",
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (profilePausedCount > 0) "Resume Uploading ($profilePausedCount left)" else "Resume Uploading"
+                        )
+                    }
+                } else {
+                    FilledTonalButton(
+                        onClick = {
+                            UploadControlManager.pauseUploading(context, notifyUser = true)
+                            android.widget.Toast.makeText(context, "Uploading paused", android.widget.Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Pause,
+                            contentDescription = "Pause Uploading",
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(text = "Pause Uploading")
+                    }
                 }
 
                 val powerManager = remember(context) {
@@ -3934,7 +4251,8 @@ data class ExifInfo(
     val shutter: String? = null,
     val aperture: String? = null,
     val latitude: Double? = null,
-    val longitude: Double? = null
+    val longitude: Double? = null,
+    val altitude: Double? = null
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -3942,6 +4260,7 @@ data class ExifInfo(
 fun PhotoDetailsBottomSheet(
     photo: Photo,
     localFile: java.io.File? = null,
+    localUri: Uri? = null,
     baseUrl: String = "",
     onPhotoDeleted: (() -> Unit)? = null,
     onDismiss: () -> Unit
@@ -3967,65 +4286,16 @@ fun PhotoDetailsBottomSheet(
         }
     }
     
-    val exifData = remember(photo, localFile) {
-        if (localFile != null && localFile.exists()) {
-            try {
-                val exif = ExifInterface(localFile.absolutePath)
-                val latLong = FloatArray(2)
-                val hasLatLong = exif.getLatLong(latLong)
-                
-                ExifInfo(
-                    camera = exif.getAttribute(ExifInterface.TAG_MODEL)?.takeIf { it.isNotBlank() },
-                    iso = exif.getAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS)?.takeIf { it.isNotBlank() },
-                    shutter = exif.getAttribute(ExifInterface.TAG_EXPOSURE_TIME)?.takeIf { it.isNotBlank() }?.let { "${it}s" },
-                    aperture = exif.getAttribute(ExifInterface.TAG_F_NUMBER)?.takeIf { it.isNotBlank() }?.let { "f/$it" },
-                    latitude = if (hasLatLong) latLong[0].toDouble() else null,
-                    longitude = if (hasLatLong) latLong[1].toDouble() else null
-                )
-            } catch (e: Exception) {
-                ExifInfo()
-            }
-        } else if (photo.exif_data != null) {
-            try {
-                val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
-                val exif = json.decodeFromString<Map<String, kotlinx.serialization.json.JsonElement>>(photo.exif_data)
-
-                fun safeGetString(key: String, fallback: String? = null): String? {
-                    val el = exif[key] ?: return fallback
-                    return when (el) {
-                        is kotlinx.serialization.json.JsonPrimitive -> el.content
-                        else -> el.toString()
-                    }
-                }
-
-                fun rational(v: String?): String? {
-                    if (v == null) return null
-                    val parts = v.split("/")
-                    if (parts.size == 2) {
-                        val n = parts[0].toDoubleOrNull() ?: return v
-                        val d = parts[1].toDoubleOrNull() ?: return v
-                        return if (d != 0.0) (n / d).toString() else v
-                    }
-                    return v
-                }
-                ExifInfo(
-                    camera = safeGetString("Model") ?: safeGetString("Make"),
-                    iso = safeGetString("ISOSpeedRatings"),
-                    shutter = rational(safeGetString("ExposureTime"))?.let { "${it}s" },
-                    aperture = rational(safeGetString("FNumber"))?.let { "f/$it" },
-                    latitude = photo.latitude?.toDoubleOrNull(),
-                    longitude = photo.longitude?.toDoubleOrNull()
-                )
-            } catch (e: Exception) {
-                ExifInfo(
-                    latitude = photo.latitude?.toDoubleOrNull(),
-                    longitude = photo.longitude?.toDoubleOrNull()
-                )
-            }
+    val exifData = remember(photo, localFile, localUri) {
+        if (localUri != null || (localFile != null && localFile.exists())) {
+            ExifMetadataExtractor.extractFromLocal(context, localUri, localFile)
         } else {
-            ExifInfo(
-                latitude = photo.latitude?.toDoubleOrNull(),
-                longitude = photo.longitude?.toDoubleOrNull()
+            ExifMetadataExtractor.extractFromRemoteJson(
+                exifJson = photo.exif_data,
+                latitude = photo.latitude,
+                longitude = photo.longitude,
+                width = photo.width?.toIntOrNull(),
+                height = photo.height?.toIntOrNull()
             )
         }
     }
@@ -4328,47 +4598,92 @@ fun PhotoDetailsBottomSheet(
             // Basic Info Section
             MetadataSection(title = "File Details") {
                 MetadataRow(Icons.Default.Description, "Filename", photo.filename)
-                MetadataRow(Icons.Default.CalendarToday, "Captured", photo.taken_at ?: "Unknown")
+                val capturedDisplay = buildString {
+                    append(exifData.capturedDateTime ?: photo.taken_at ?: "Unknown")
+                    exifData.timezoneLabel?.let { append(" ($it)") }
+                }
+                MetadataRow(Icons.Default.CalendarToday, "Captured", capturedDisplay)
                 val sizeBytes = photo.size?.toLongOrNull() ?: 0L
                 MetadataRow(Icons.Default.Storage, "Size", formatSize(sizeBytes))
-                if (photo.width != null) {
-                    MetadataRow(Icons.Default.AspectRatio, "Dimensions", "${photo.width} x ${photo.height}")
+                val resolvedW = photo.width?.toIntOrNull() ?: exifData.width
+                val resolvedH = photo.height?.toIntOrNull() ?: exifData.height
+                if (resolvedW != null && resolvedH != null) {
+                    val mpSuffix = exifData.megapixels?.let { " • $it MP" } ?: ""
+                    MetadataRow(Icons.Default.AspectRatio, "Dimensions", "$resolvedW x $resolvedH$mpSuffix")
                 }
                 MetadataRow(Icons.AutoMirrored.Filled.Label, "Format", photo.mime_type ?: "Unknown")
             }
 
-            Spacer(modifier = Modifier.height(24.dp))
-
-            // EXIF Section
-            if (exifData.camera != null || exifData.iso != null || exifData.shutter != null || exifData.aperture != null) {
+            // Color & HDR Section
+            if (exifData.hasColorHdrSection) {
                 Spacer(modifier = Modifier.height(24.dp))
-                MetadataSection(title = "Camera EXIF") {
-                    exifData.camera?.let { MetadataRow(Icons.Default.CameraAlt, "Camera", it) }
-                    exifData.iso?.let { MetadataRow(Icons.Default.Iso, "ISO", it) }
-                    exifData.shutter?.let { MetadataRow(Icons.Default.ShutterSpeed, "Shutter", it) }
-                    exifData.aperture?.let { MetadataRow(Icons.Default.Camera, "Aperture", it) }
+                MetadataSection(title = "Color & HDR") {
+                    exifData.colorProfile?.let { MetadataRow(Icons.Default.Palette, "Color Profile", it) }
+                    if (exifData.isUltraHdr) {
+                        val gainMapLabel = exifData.gainMapLength?.let {
+                            "Ultra HDR (${it / 1024} KB GainMap)"
+                        } ?: "Ultra HDR (GainMap)"
+                        MetadataRow(Icons.Default.HdrOn, "Dynamic Range", gainMapLabel)
+                    }
                 }
             }
 
-            // Location Section
-            if (exifData.latitude != null && exifData.longitude != null) {
+            // EXIF Section
+            if (exifData.hasCameraSection) {
                 Spacer(modifier = Modifier.height(24.dp))
-                MetadataSection(title = "Location") {
-                    MetadataRow(Icons.Default.LocationOn, "Coordinates", "${exifData.latitude}, ${exifData.longitude}")
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Button(
-                        onClick = {
-                            val gmmIntentUri = Uri.parse("geo:0,0?q=${exifData.latitude},${exifData.longitude}(${photo.filename})")
-                            val mapIntent = Intent(Intent.ACTION_VIEW, gmmIntentUri)
-                            mapIntent.setPackage("com.google.android.apps.maps")
-                            context.startActivity(mapIntent)
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(Icons.Default.Map, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("View on Google Maps")
+                MetadataSection(title = "Camera & Lens EXIF") {
+                    exifData.camera?.let { MetadataRow(Icons.Default.CameraAlt, "Camera", it) }
+                    exifData.software?.let { MetadataRow(Icons.Default.Memory, "Software", it) }
+                    exifData.focalLength?.let { MetadataRow(Icons.Default.CenterFocusStrong, "Focal Length", it) }
+                    exifData.aperture?.let { MetadataRow(Icons.Default.Camera, "Aperture", it) }
+                    exifData.shutter?.let { MetadataRow(Icons.Default.ShutterSpeed, "Shutter", it) }
+                    exifData.iso?.let { MetadataRow(Icons.Default.Iso, "ISO", it) }
+                    exifData.exposureBias?.let { MetadataRow(Icons.Default.Exposure, "Exposure Bias", it) }
+                    exifData.flash?.let { MetadataRow(Icons.Default.FlashOn, "Flash", it) }
+                    exifData.whiteBalance?.let { MetadataRow(Icons.Default.WbSunny, "White Balance", it) }
+                    exifData.meteringMode?.let { MetadataRow(Icons.Default.Tune, "Metering", it) }
+                    exifData.digitalZoom?.let { MetadataRow(Icons.Default.ZoomIn, "Digital Zoom", it) }
+                    exifData.cameraHints?.let { MetadataRow(Icons.Default.AutoAwesome, "Camera Hints", it) }
+                }
+            }
+
+            // Location & GPS Section
+            val hasCoordinates = exifData.latitude != null && exifData.longitude != null
+            if (exifData.hasLocationSection) {
+                Spacer(modifier = Modifier.height(24.dp))
+                MetadataSection(title = "Location & GPS") {
+                    if (hasCoordinates) {
+                        MetadataRow(Icons.Default.LocationOn, "Coordinates", "${exifData.latitude}, ${exifData.longitude}")
+                    }
+                    exifData.altitude?.let { altMeters ->
+                        MetadataRow(
+                            Icons.Default.Terrain,
+                            "Altitude",
+                            MediaLocationUtils.formatAltitude(altMeters)
+                        )
+                    }
+                    exifData.gpsProcessingMethod?.let {
+                        MetadataRow(Icons.Default.GpsFixed, "GPS Fix", it)
+                    }
+                    exifData.gpsUtcTime?.let {
+                        MetadataRow(Icons.Default.AccessTime, "GPS UTC Time", it)
+                    }
+                    if (hasCoordinates) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Button(
+                            onClick = {
+                                val gmmIntentUri = Uri.parse("geo:0,0?q=${exifData.latitude},${exifData.longitude}(${photo.filename})")
+                                val mapIntent = Intent(Intent.ACTION_VIEW, gmmIntentUri)
+                                mapIntent.setPackage("com.google.android.apps.maps")
+                                context.startActivity(mapIntent)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(Icons.Default.Map, contentDescription = null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("View on Google Maps")
+                        }
                     }
                 }
             }

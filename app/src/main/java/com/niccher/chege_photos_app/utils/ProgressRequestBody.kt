@@ -14,6 +14,8 @@ class ProgressRequestBody(
 
     override fun contentType(): MediaType? = delegate.contentType()
 
+    override fun isOneShot(): Boolean = true
+
     override fun contentLength(): Long = delegate.contentLength()
 
     override fun writeTo(sink: BufferedSink) {
